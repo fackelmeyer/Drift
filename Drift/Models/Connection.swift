@@ -77,11 +77,55 @@ struct S3Connection: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Unified Connection Wrapper
+
+enum Connection: Identifiable, Codable, Hashable, Sendable {
+    case s3(S3Connection)
+    case sftp(SFTPConnection)
+
+    var id: UUID {
+        switch self {
+        case .s3(let c): return c.id
+        case .sftp(let c): return c.id
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .s3(let c): return c.name
+        case .sftp(let c): return c.name
+        }
+    }
+
+    var connectionType: ConnectionType {
+        switch self {
+        case .s3: return .s3
+        case .sftp: return .sftp
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .s3: return "externaldrive"
+        case .sftp: return "server.rack"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .s3(let c):
+            return c.provider == .custom ? c.endpoint : c.provider.rawValue
+        case .sftp(let c):
+            return "\(c.host):\(c.port)"
+        }
+    }
+}
+
 // MARK: - Connection Store
 
 @Observable
 final class ConnectionStore {
-    var connections: [S3Connection] = []
+    var connections: [Connection] = []
 
     private let fileURL: URL
 
@@ -92,6 +136,18 @@ final class ConnectionStore {
         self.fileURL = driftDir.appendingPathComponent("connections.json")
         load()
     }
+
+    // MARK: - Convenience accessors
+
+    var s3Connections: [S3Connection] {
+        connections.compactMap { if case .s3(let c) = $0 { return c } else { return nil } }
+    }
+
+    var sftpConnections: [SFTPConnection] {
+        connections.compactMap { if case .sftp(let c) = $0 { return c } else { return nil } }
+    }
+
+    // MARK: - Persistence
 
     func save() {
         do {
@@ -106,26 +162,58 @@ final class ConnectionStore {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         do {
             let data = try Data(contentsOf: fileURL)
-            connections = try JSONDecoder().decode([S3Connection].self, from: data)
+            // Try new unified format first
+            connections = try JSONDecoder().decode([Connection].self, from: data)
         } catch {
-            print("Failed to load connections: \(error)")
+            // Fall back: migrate old [S3Connection] format
+            do {
+                let data = try Data(contentsOf: fileURL)
+                let legacy = try JSONDecoder().decode([S3Connection].self, from: data)
+                connections = legacy.map { .s3($0) }
+                save() // Re-save in new format
+            } catch {
+                print("Failed to load connections: \(error)")
+            }
         }
     }
 
-    func add(_ connection: S3Connection) {
-        connections.append(connection)
+    // MARK: - S3 CRUD
+
+    func addS3(_ connection: S3Connection) {
+        connections.append(.s3(connection))
         save()
     }
 
-    func update(_ connection: S3Connection) {
+    func updateS3(_ connection: S3Connection) {
         if let index = connections.firstIndex(where: { $0.id == connection.id }) {
-            connections[index] = connection
+            connections[index] = .s3(connection)
             save()
         }
     }
 
-    func delete(_ connection: S3Connection) {
+    // MARK: - SFTP CRUD
+
+    func addSFTP(_ connection: SFTPConnection) {
+        connections.append(.sftp(connection))
+        save()
+    }
+
+    func updateSFTP(_ connection: SFTPConnection) {
+        if let index = connections.firstIndex(where: { $0.id == connection.id }) {
+            connections[index] = .sftp(connection)
+            save()
+        }
+    }
+
+    // MARK: - Generic
+
+    func delete(_ connection: Connection) {
         connections.removeAll { $0.id == connection.id }
+        save()
+    }
+
+    func deleteByID(_ id: UUID) {
+        connections.removeAll { $0.id == id }
         save()
     }
 }

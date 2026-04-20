@@ -1,3 +1,10 @@
+//
+//  KeychainService.swift
+//  Drift
+//
+//  Created by Jonas Fackelmeyer on 20.04.26.
+//
+
 import Foundation
 import Security
 
@@ -17,50 +24,66 @@ enum KeychainError: Error, LocalizedError {
     }
 }
 
+enum KeychainServiceType: String, Sendable {
+    case s3 = "com.drift.s3credentials"
+    case sftp = "com.drift.sftpcredentials"
+}
+
 enum KeychainService: Sendable {
-    private static let service = "com.drift.s3credentials"
 
     // MARK: - Save Secret Access Key
 
-    static func saveSecretKey(_ secret: String, for connectionID: UUID) throws {
+    static func saveSecretKey(_ secret: String, for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws {
+        let service = serviceType.rawValue
         guard let data = secret.data(using: .utf8) else {
             throw KeychainError.invalidData
         }
 
-        let query: [String: Any] = [
+        // Try Data Protection keychain first, fall back to legacy if it fails (-34018 etc.)
+        let dpStatus = saveToKeychain(data: data, service: service, account: connectionID.uuidString, useDataProtection: true)
+        if dpStatus == errSecSuccess { return }
+
+        // Fallback to legacy keychain
+        let legacyStatus = saveToKeychain(data: data, service: service, account: connectionID.uuidString, useDataProtection: false)
+        guard legacyStatus == errSecSuccess else {
+            throw KeychainError.unexpectedStatus(legacyStatus)
+        }
+    }
+
+    private static func saveToKeychain(data: Data, service: String, account: String, useDataProtection: Bool) -> OSStatus {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: connectionID.uuidString,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            kSecUseDataProtectionKeychain as String: true
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data
         ]
+        if useDataProtection {
+            query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
 
         let status = SecItemAdd(query as CFDictionary, nil)
 
         if status == errSecDuplicateItem {
-            // Update existing
-            let updateQuery: [String: Any] = [
+            var updateQuery: [String: Any] = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: service,
-                kSecAttrAccount as String: connectionID.uuidString,
-                kSecUseDataProtectionKeychain as String: true
+                kSecAttrAccount as String: account
             ]
-            let attributes: [String: Any] = [
-                kSecValueData as String: data
-            ]
-            let updateStatus = SecItemUpdate(updateQuery as CFDictionary, attributes as CFDictionary)
-            guard updateStatus == errSecSuccess else {
-                throw KeychainError.unexpectedStatus(updateStatus)
+            if useDataProtection {
+                updateQuery[kSecUseDataProtectionKeychain as String] = true
             }
-        } else if status != errSecSuccess {
-            throw KeychainError.unexpectedStatus(status)
+            let attributes: [String: Any] = [kSecValueData as String: data]
+            return SecItemUpdate(updateQuery as CFDictionary, attributes as CFDictionary)
         }
+
+        return status
     }
 
     // MARK: - Load Secret Access Key
 
-    static func loadSecretKey(for connectionID: UUID) throws -> String {
+    static func loadSecretKey(for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws -> String {
+        let service = serviceType.rawValue
         // Try data protection keychain first
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -103,7 +126,8 @@ enum KeychainService: Sendable {
 
     // MARK: - Delete Secret Access Key
 
-    static func deleteSecretKey(for connectionID: UUID) throws {
+    static func deleteSecretKey(for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws {
+        let service = serviceType.rawValue
         // Delete from data protection keychain
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -129,7 +153,8 @@ enum KeychainService: Sendable {
 
     // MARK: - Check if Secret Exists
 
-    static func hasSecretKey(for connectionID: UUID) -> Bool {
+    static func hasSecretKey(for connectionID: UUID, serviceType: KeychainServiceType = .s3) -> Bool {
+        let service = serviceType.rawValue
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

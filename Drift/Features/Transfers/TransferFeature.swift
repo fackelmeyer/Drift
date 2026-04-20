@@ -1,3 +1,10 @@
+//
+//  TransferFeature.swift
+//  Drift
+//
+//  Created by Jonas Fackelmeyer on 20.04.26.
+//
+
 import Foundation
 import ComposableArchitecture
 
@@ -27,8 +34,8 @@ nonisolated struct TransferFeature: Reducer, Sendable {
     }
 
     enum Action: Sendable {
-        case queueUpload(connectionID: UUID, localURL: URL, bucket: String, key: String, totalBytes: Int64)
-        case queueDownload(connectionID: UUID, bucket: String, key: String, destination: URL, totalBytes: Int64)
+        case queueUpload(connectionID: UUID, localURL: URL, container: String, remotePath: String, totalBytes: Int64)
+        case queueDownload(connectionID: UUID, container: String, remotePath: String, destination: URL, totalBytes: Int64)
         case startNext
         case pause(id: UUID)
         case resume(id: UUID)
@@ -45,12 +52,12 @@ nonisolated struct TransferFeature: Reducer, Sendable {
 
     nonisolated func reduce(into state: inout State, action: Action) -> Effect<Action> {
         switch action {
-        case let .queueUpload(connectionID, localURL, bucket, key, totalBytes):
+        case let .queueUpload(connectionID, localURL, container, remotePath, totalBytes):
             let item = TransferItem(
                 connectionID: connectionID,
                 localURL: localURL,
-                bucket: bucket,
-                remoteKey: key,
+                container: container,
+                remotePath: remotePath,
                 direction: .upload,
                 totalBytes: totalBytes
             )
@@ -58,12 +65,12 @@ nonisolated struct TransferFeature: Reducer, Sendable {
             state.showTransferPanel = true
             return .send(.startNext)
 
-        case let .queueDownload(connectionID, bucket, key, destination, totalBytes):
+        case let .queueDownload(connectionID, container, remotePath, destination, totalBytes):
             let item = TransferItem(
                 connectionID: connectionID,
                 localURL: destination,
-                bucket: bucket,
-                remoteKey: key,
+                container: container,
+                remotePath: remotePath,
                 direction: .download,
                 totalBytes: totalBytes
             )
@@ -133,8 +140,8 @@ nonisolated struct TransferFeature: Reducer, Sendable {
             state.transfers[index].progress = 1.0
             let entry = TransferLogEntry(
                 fileName: transfer.localURL.lastPathComponent,
-                bucket: transfer.bucket,
-                remoteKey: transfer.remoteKey,
+                container: transfer.container,
+                remotePath: transfer.remotePath,
                 direction: transfer.direction,
                 totalBytes: transfer.totalBytes,
                 status: .completed
@@ -166,8 +173,8 @@ nonisolated struct TransferFeature: Reducer, Sendable {
             state.transfers[index].status = .failed
             let entry = TransferLogEntry(
                 fileName: transfer.localURL.lastPathComponent,
-                bucket: transfer.bucket,
-                remoteKey: transfer.remoteKey,
+                container: transfer.container,
+                remotePath: transfer.remotePath,
                 direction: transfer.direction,
                 totalBytes: transfer.totalBytes,
                 status: .failed,
@@ -181,15 +188,15 @@ nonisolated struct TransferFeature: Reducer, Sendable {
         case let .transferStarted(id):
             guard let transfer = state.transfers[id: id] else { return .none }
             let connectionID = transfer.connectionID
-            let bucket = transfer.bucket
-            let key = transfer.remoteKey
+            let container = transfer.container
+            let remotePath = transfer.remotePath
             let localURL = transfer.localURL
             let direction = transfer.direction
             let transferID = transfer.id
             let totalBytes = transfer.totalBytes
 
             return .run { send in
-                guard let service = await S3ServiceRegistry.shared.service(for: connectionID) else {
+                guard let service = await ServiceRegistry.shared.service(for: connectionID) else {
                     await send(.transferFailed(id: transferID, error: "No active connection for transfer"))
                     return
                 }
@@ -197,7 +204,7 @@ nonisolated struct TransferFeature: Reducer, Sendable {
                 do {
                     switch direction {
                     case .upload:
-                        try await service.upload(localURL: localURL, bucket: bucket, key: key) { progressValue in
+                        try await service.upload(localURL: localURL, container: container, remotePath: remotePath) { progressValue in
                             let bytes = Int64(progressValue * Double(totalBytes))
                             Task {
                                 await send(.transferProgressUpdated(id: transferID, progress: progressValue, bytesTransferred: bytes))
@@ -205,7 +212,7 @@ nonisolated struct TransferFeature: Reducer, Sendable {
                         }
                         await send(.transferCompleted(id: transferID))
                     case .download:
-                        try await service.download(bucket: bucket, key: key, to: localURL) { progressValue in
+                        try await service.download(container: container, remotePath: remotePath, to: localURL) { progressValue in
                             let bytes = Int64(progressValue * Double(totalBytes))
                             Task {
                                 await send(.transferProgressUpdated(id: transferID, progress: progressValue, bytesTransferred: bytes))
@@ -216,7 +223,13 @@ nonisolated struct TransferFeature: Reducer, Sendable {
                 } catch is CancellationError {
                     // Intentional pause/cancel — do nothing
                 } catch {
-                    await send(.transferFailed(id: transferID, error: S3ServiceError.describe(error)))
+                    let errorDesc: String
+                    if let connType = await ServiceRegistry.shared.connectionType(for: connectionID), connType == .sftp {
+                        errorDesc = SFTPService.describeError(error)
+                    } else {
+                        errorDesc = S3ServiceError.describe(error)
+                    }
+                    await send(.transferFailed(id: transferID, error: errorDesc))
                 }
             }
             .cancellable(id: transferID)

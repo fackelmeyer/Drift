@@ -122,7 +122,7 @@ struct TransferListView: View {
                                 .lineLimit(1)
 
                             HStack(spacing: 8) {
-                                Text(entry.bucket)
+                                Text(entry.container)
                                     .font(.caption)
                                     .foregroundStyle(.tertiary)
 

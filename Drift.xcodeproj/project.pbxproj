@@ -10,6 +10,7 @@
 		840DD5262F963633007D7F0A /* SotoS3 in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5252F963633007D7F0A /* SotoS3 */; };
 		840DD5282F96363C007D7F0A /* SotoS3FileTransfer in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5272F96363C007D7F0A /* SotoS3FileTransfer */; };
 		840DD52A2F963646007D7F0A /* ComposableArchitecture in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5292F963646007D7F0A /* ComposableArchitecture */; };
+		84F2CEDE2F965BE20054D3E2 /* Citadel in Frameworks */ = {isa = PBXBuildFile; productRef = 84F2CEDD2F965BE20054D3E2 /* Citadel */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -59,6 +60,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				840DD5282F96363C007D7F0A /* SotoS3FileTransfer in Frameworks */,
+				84F2CEDE2F965BE20054D3E2 /* Citadel in Frameworks */,
 				840DD5262F963633007D7F0A /* SotoS3 in Frameworks */,
 				840DD52A2F963646007D7F0A /* ComposableArchitecture in Frameworks */,
 			);
@@ -132,6 +134,7 @@
 				840DD5252F963633007D7F0A /* SotoS3 */,
 				840DD5272F96363C007D7F0A /* SotoS3FileTransfer */,
 				840DD5292F963646007D7F0A /* ComposableArchitecture */,
+				84F2CEDD2F965BE20054D3E2 /* Citadel */,
 			);
 			productName = Drift;
 			productReference = 840DD4D12F962DDE007D7F0A /* Drift.app */;
@@ -219,6 +222,7 @@
 				840DD5212F963529007D7F0A /* XCRemoteSwiftPackageReference "soto" */,
 				840DD5222F963552007D7F0A /* XCRemoteSwiftPackageReference "soto-s3-file-transfer" */,
 				840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */,
+				84F2CEDC2F965BD00054D3E2 /* XCRemoteSwiftPackageReference "Citadel" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 840DD4D22F962DDE007D7F0A /* Products */;
@@ -686,6 +690,14 @@
 				minimumVersion = 1.25.5;
 			};
 		};
+		84F2CEDC2F965BD00054D3E2 /* XCRemoteSwiftPackageReference "Citadel" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/orlandos-nl/Citadel.git";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 0.12.1;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -703,6 +715,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */;
 			productName = ComposableArchitecture;
+		};
+		84F2CEDD2F965BE20054D3E2 /* Citadel */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 84F2CEDC2F965BD00054D3E2 /* XCRemoteSwiftPackageReference "Citadel" */;
+			productName = Citadel;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

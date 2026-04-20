@@ -157,9 +157,9 @@ struct ConnectionFormView: View {
         )
 
         if existingConnection != nil {
-            connectionStore.update(connection)
+            connectionStore.updateS3(connection)
         } else {
-            connectionStore.add(connection)
+            connectionStore.addS3(connection)
         }
 
         dismiss()

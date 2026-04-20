@@ -8,6 +8,27 @@ struct RemoteItem: Identifiable, Hashable, Sendable {
     let lastModified: Date?
     let storageClass: String?
     let contentType: String?
+    let permissions: UInt32?
+
+    nonisolated init(
+        id: String,
+        name: String,
+        kind: Kind,
+        size: Int64?,
+        lastModified: Date?,
+        storageClass: String?,
+        contentType: String?,
+        permissions: UInt32? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.lastModified = lastModified
+        self.storageClass = storageClass
+        self.contentType = contentType
+        self.permissions = permissions
+    }
 
     enum Kind: String, Sendable, Hashable {
         case bucket
@@ -76,6 +97,21 @@ struct RemoteItem: Identifiable, Hashable, Sendable {
         default:
             return "doc"
         }
+    }
+
+    // MARK: - SFTP Helpers
+
+    var displayPermissions: String? {
+        guard let permissions else { return nil }
+        return Self.formatUnixPermissions(permissions)
+    }
+
+    private static func formatUnixPermissions(_ mode: UInt32) -> String {
+        let perms = ["---", "--x", "-w-", "-wx", "r--", "r-x", "rw-", "rwx"]
+        let owner = perms[Int((mode >> 6) & 0o7)]
+        let group = perms[Int((mode >> 3) & 0o7)]
+        let other = perms[Int(mode & 0o7)]
+        return owner + group + other
     }
 
     private static let dateFormatter: DateFormatter = {

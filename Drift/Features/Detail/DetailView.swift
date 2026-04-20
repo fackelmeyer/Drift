@@ -48,8 +48,8 @@ struct DetailView: View {
                     // Actions
                     actionsSection(item)
 
-                    // Tags (files only)
-                    if !item.isDirectory {
+                    // Tags (S3 files only)
+                    if !item.isDirectory && browserState?.canEditTags == true {
                         Divider()
                         TagsSection(
                             bucket: browserState?.currentBucket ?? "",
@@ -58,8 +58,8 @@ struct DetailView: View {
                         )
                     }
 
-                    // Versions (files only)
-                    if !item.isDirectory {
+                    // Versions (S3 files only)
+                    if !item.isDirectory && browserState?.canViewVersions == true {
                         Divider()
                         DisclosureGroup("Versions") {
                             VersionListView(
@@ -103,6 +103,10 @@ struct DetailView: View {
             if let contentType = item.contentType {
                 MetadataRow(label: "Content Type", value: contentType)
             }
+
+            if let perms = item.displayPermissions {
+                MetadataRow(label: "Permissions", value: perms)
+            }
         }
     }
 
@@ -120,25 +124,29 @@ struct DetailView: View {
                         Label("Preview", systemImage: "eye")
                     }
 
-                    Button {
-                        Task { await browserState?.generatePresignedURL(for: item) }
-                    } label: {
-                        Label("Share Link", systemImage: "link")
+                    if browserState?.canGeneratePresignedURL == true {
+                        Button {
+                            Task { await browserState?.generatePresignedURL(for: item) }
+                        } label: {
+                            Label("Share Link", systemImage: "link")
+                        }
                     }
                 }
 
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("s3://\(item.id)", forType: .string)
-                } label: {
-                    Label("Copy S3 URI", systemImage: "doc.on.doc")
+                if browserState?.isS3 == true {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("s3://\(item.id)", forType: .string)
+                    } label: {
+                        Label("Copy S3 URI", systemImage: "doc.on.doc")
+                    }
                 }
 
                 Button {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(item.id, forType: .string)
                 } label: {
-                    Label("Copy Key", systemImage: "key")
+                    Label(browserState?.isSFTP == true ? "Copy Path" : "Copy Key", systemImage: "key")
                 }
             }
         }
@@ -261,7 +269,7 @@ struct TagsSection: View {
 
     private func loadTags() async {
         guard let connectionID,
-              let service = S3ServiceRegistry.shared.service(for: connectionID) else { return }
+              let service = ServiceRegistry.shared.s3Service(for: connectionID) else { return }
         isLoading = true
         error = nil
         do {
@@ -275,7 +283,7 @@ struct TagsSection: View {
 
     private func saveTags() async {
         guard let connectionID,
-              let service = S3ServiceRegistry.shared.service(for: connectionID) else { return }
+              let service = ServiceRegistry.shared.s3Service(for: connectionID) else { return }
         isSaving = true
         error = nil
         let validTags = tags.filter { !$0.key.isEmpty }

@@ -72,12 +72,14 @@ struct MainWindow: View {
         }
         .keyboardShortcut("u")
 
-        Button {
-            browserState.showSyncSheet = true
-        } label: {
-            Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+        if browserState.canSync {
+            Button {
+                browserState.showSyncSheet = true
+            } label: {
+                Label("Sync", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(browserState.currentBucket == nil)
         }
-        .disabled(browserState.currentBucket == nil)
 
         Button {
             transferStore.send(.toggleTransferPanel)

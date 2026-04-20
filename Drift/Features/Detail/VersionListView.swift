@@ -48,7 +48,7 @@ struct VersionListView: View {
 
     private func loadVersions() async {
         guard let connectionID,
-              let service = S3ServiceRegistry.shared.service(for: connectionID) else { return }
+              let service = ServiceRegistry.shared.s3Service(for: connectionID) else { return }
         isLoading = true
         error = nil
         do {
@@ -125,7 +125,7 @@ struct VersionRow: View {
 
     private func restoreVersion() async {
         guard let connectionID,
-              let service = S3ServiceRegistry.shared.service(for: connectionID) else { return }
+              let service = ServiceRegistry.shared.s3Service(for: connectionID) else { return }
         do {
             try await service.restoreObjectVersion(bucket: bucket, key: key, versionId: version.id)
             onReload()

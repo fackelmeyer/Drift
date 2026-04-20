@@ -8,8 +8,8 @@ nonisolated enum TransferLogStatus: String, Codable, Sendable {
 nonisolated struct TransferLogEntry: Identifiable, Codable, Sendable {
     let id: UUID
     let fileName: String
-    let bucket: String
-    let remoteKey: String
+    let container: String
+    let remotePath: String
     let direction: TransferDirection
     let totalBytes: Int64
     let status: TransferLogStatus
@@ -19,8 +19,8 @@ nonisolated struct TransferLogEntry: Identifiable, Codable, Sendable {
     init(
         id: UUID = UUID(),
         fileName: String,
-        bucket: String,
-        remoteKey: String,
+        container: String,
+        remotePath: String,
         direction: TransferDirection,
         totalBytes: Int64,
         status: TransferLogStatus,
@@ -29,8 +29,8 @@ nonisolated struct TransferLogEntry: Identifiable, Codable, Sendable {
     ) {
         self.id = id
         self.fileName = fileName
-        self.bucket = bucket
-        self.remoteKey = remoteKey
+        self.container = container
+        self.remotePath = remotePath
         self.direction = direction
         self.totalBytes = totalBytes
         self.status = status

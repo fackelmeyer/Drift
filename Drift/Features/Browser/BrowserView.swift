@@ -124,13 +124,19 @@ struct BrowserDialogsModifier: ViewModifier {
         let prefix = state.currentPrefix ?? ""
 
         for url in urls {
-            let key = prefix + url.lastPathComponent
+            let remotePath: String
+            if state.isSFTP {
+                let basePath = prefix.hasSuffix("/") ? prefix : prefix + "/"
+                remotePath = basePath + url.lastPathComponent
+            } else {
+                remotePath = prefix + url.lastPathComponent
+            }
             let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             transferStore.send(.queueUpload(
                 connectionID: connectionID,
                 localURL: url,
-                bucket: bucket,
-                key: key,
+                container: bucket,
+                remotePath: remotePath,
                 totalBytes: fileSize
             ))
         }
@@ -147,7 +153,7 @@ struct BreadcrumbBar: View {
             Button {
                 Task { await state.loadBuckets() }
             } label: {
-                Image(systemName: "tray.2.fill")
+                Image(systemName: state.isSFTP ? "server.rack" : "tray.2.fill")
                     .font(.caption)
             }
             .buttonStyle(.plain)
@@ -338,8 +344,8 @@ struct FileTableView: View {
 
         transferStore.send(.queueDownload(
             connectionID: connectionID,
-            bucket: bucket,
-            key: item.id,
+            container: bucket,
+            remotePath: item.id,
             destination: destinationURL,
             totalBytes: item.size ?? 0
         ))
@@ -354,13 +360,19 @@ struct FileTableView: View {
 
         for url in urls {
             guard url.isFileURL else { continue }
-            let key = prefix + url.lastPathComponent
+            let remotePath: String
+            if state.isSFTP {
+                let basePath = prefix.hasSuffix("/") ? prefix : prefix + "/"
+                remotePath = basePath + url.lastPathComponent
+            } else {
+                remotePath = prefix + url.lastPathComponent
+            }
             let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
             transferStore.send(.queueUpload(
                 connectionID: connectionID,
                 localURL: url,
-                bucket: bucket,
-                key: key,
+                container: bucket,
+                remotePath: remotePath,
                 totalBytes: fileSize
             ))
         }
@@ -389,7 +401,7 @@ struct FileContextMenu: View {
     private var emptyAreaMenu: some View {
         Button("New Folder") { state.showNewFolderAlert = true }
         Button("Upload Files…") { state.showUploadPicker = true }
-        if state.clipboard != nil {
+        if state.canCopyPaste, state.clipboard != nil {
             Button("Paste") { Task { await state.paste() } }
         }
     }
@@ -409,12 +421,16 @@ struct FileContextMenu: View {
                 Button("Edit") { Task { await state.editItem(item) } }
             }
             Button("Download…") { /* handled by parent */ }
-            Divider()
-            Button("Share Link…") { Task { await state.generatePresignedURL(for: item) } }
+            if state.canGeneratePresignedURL {
+                Divider()
+                Button("Share Link…") { Task { await state.generatePresignedURL(for: item) } }
+            }
         }
         Divider()
         Button("Rename…") { state.startRename(item) }
-        clipboardMenu(for: [item])
+        if state.canCopyPaste {
+            clipboardMenu(for: [item])
+        }
         Divider()
         Button("Copy Key") {
             NSPasteboard.general.clearContents()
@@ -426,8 +442,10 @@ struct FileContextMenu: View {
 
     @ViewBuilder
     private func multiItemMenu(_ items: [RemoteItem]) -> some View {
-        clipboardMenu(for: items)
-        Divider()
+        if state.canCopyPaste {
+            clipboardMenu(for: items)
+            Divider()
+        }
         Button("Delete \(items.count) Items…", role: .destructive) {
             state.confirmDelete(items)
         }

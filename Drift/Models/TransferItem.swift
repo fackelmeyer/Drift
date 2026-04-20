@@ -17,8 +17,8 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
     let id: UUID
     let connectionID: UUID
     let localURL: URL
-    let bucket: String
-    let remoteKey: String
+    let container: String
+    let remotePath: String
     let direction: TransferDirection
     var status: TransferStatus
     var progress: Double
@@ -35,8 +35,8 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
         id: UUID = UUID(),
         connectionID: UUID,
         localURL: URL,
-        bucket: String,
-        remoteKey: String,
+        container: String,
+        remotePath: String,
         direction: TransferDirection,
         status: TransferStatus = .queued,
         progress: Double = 0,
@@ -50,8 +50,8 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
         self.id = id
         self.connectionID = connectionID
         self.localURL = localURL
-        self.bucket = bucket
-        self.remoteKey = remoteKey
+        self.container = container
+        self.remotePath = remotePath
         self.direction = direction
         self.status = status
         self.progress = progress

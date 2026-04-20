@@ -135,7 +135,7 @@ struct SyncView: View {
     private func startSync() async {
         guard let localFolder,
               let connectionID,
-              let service = S3ServiceRegistry.shared.service(for: connectionID) else { return }
+              let service = ServiceRegistry.shared.s3Service(for: connectionID) else { return }
 
         isSyncing = true
         error = nil

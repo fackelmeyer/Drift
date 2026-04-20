@@ -4,26 +4,53 @@ import SotoCore
 import SotoS3
 import SotoS3FileTransfer
 
-// MARK: - S3 Service Registry
+// MARK: - Unified Service Registry
 
-/// Shared registry that allows the transfer engine to look up S3Service instances by connection ID.
+/// Shared registry mapping connection IDs to service instances (S3 or SFTP).
 @MainActor
-final class S3ServiceRegistry {
-    static let shared = S3ServiceRegistry()
-    private var services: [UUID: S3Service] = [:]
+final class ServiceRegistry {
+    static let shared = ServiceRegistry()
+    private var services: [UUID: any RemoteFileService] = [:]
+    private var capabilitiesMap: [UUID: ServiceCapabilities] = [:]
+    private var connectionTypes: [UUID: ConnectionType] = [:]
 
-    func register(_ service: S3Service, for connectionID: UUID) {
+    func register(_ service: any RemoteFileService, for connectionID: UUID, type: ConnectionType, capabilities: ServiceCapabilities) {
         services[connectionID] = service
+        capabilitiesMap[connectionID] = capabilities
+        connectionTypes[connectionID] = type
     }
 
     func unregister(connectionID: UUID) {
         services.removeValue(forKey: connectionID)
+        capabilitiesMap.removeValue(forKey: connectionID)
+        connectionTypes.removeValue(forKey: connectionID)
     }
 
-    func service(for connectionID: UUID) -> S3Service? {
+    func service(for connectionID: UUID) -> (any RemoteFileService)? {
         services[connectionID]
     }
+
+    func capabilities(for connectionID: UUID) -> ServiceCapabilities? {
+        capabilitiesMap[connectionID]
+    }
+
+    func connectionType(for connectionID: UUID) -> ConnectionType? {
+        connectionTypes[connectionID]
+    }
+
+    /// Typed accessor for S3-specific operations
+    func s3Service(for connectionID: UUID) -> S3Service? {
+        services[connectionID] as? S3Service
+    }
+
+    /// Typed accessor for SFTP-specific operations
+    func sftpService(for connectionID: UUID) -> SFTPService? {
+        services[connectionID] as? SFTPService
+    }
 }
+
+/// Backward-compatible alias during transition
+typealias S3ServiceRegistry = ServiceRegistry
 
 // MARK: - S3 Error Helpers
 
@@ -502,5 +529,68 @@ actor S3Service {
 
     func shutdown() async throws {
         try await awsClient.shutdown()
+    }
+}
+
+// MARK: - RemoteFileService Conformance
+
+extension S3Service: RemoteFileService {
+    static func describeError(_ error: Error) -> String {
+        S3ServiceError.describe(error)
+    }
+
+    func listContainers() async throws -> [RemoteItem] {
+        try await listBuckets()
+    }
+
+    func listItems(container: String, path: String?) async throws -> [RemoteItem] {
+        try await listObjects(bucket: container, prefix: path)
+    }
+
+    func upload(
+        localURL: URL,
+        container: String,
+        remotePath: String,
+        progress: (@Sendable (Double) -> Void)?
+    ) async throws {
+        try await upload(localURL: localURL, bucket: container, key: remotePath, progress: progress)
+    }
+
+    func download(
+        container: String,
+        remotePath: String,
+        to localURL: URL,
+        progress: (@Sendable (Double) -> Void)?
+    ) async throws {
+        try await download(bucket: container, key: remotePath, to: localURL, progress: progress)
+    }
+
+    func deleteItem(container: String, path: String, isDirectory: Bool) async throws {
+        if isDirectory {
+            try await deleteFolder(bucket: container, prefix: path)
+        } else {
+            try await deleteObject(bucket: container, key: path)
+        }
+    }
+
+    func createFolder(container: String, path: String) async throws {
+        try await createFolder(bucket: container, prefix: path)
+    }
+
+    func renameItem(container: String, oldPath: String, newPath: String, isDirectory: Bool) async throws {
+        if isDirectory {
+            try await copyFolder(bucket: container, sourcePrefix: oldPath, destPrefix: newPath)
+            try await deleteFolder(bucket: container, prefix: oldPath)
+        } else {
+            try await renameObject(bucket: container, oldKey: oldPath, newKey: newPath)
+        }
+    }
+
+    func copyItem(container: String, sourcePath: String, destinationPath: String, isDirectory: Bool) async throws {
+        if isDirectory {
+            try await copyFolder(bucket: container, sourcePrefix: sourcePath, destPrefix: destinationPath)
+        } else {
+            try await copyObject(bucket: container, sourceKey: sourcePath, destinationKey: destinationPath)
+        }
     }
 }
