@@ -6,6 +6,12 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		840DD5262F963633007D7F0A /* SotoS3 in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5252F963633007D7F0A /* SotoS3 */; };
+		840DD5282F96363C007D7F0A /* SotoS3FileTransfer in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5272F96363C007D7F0A /* SotoS3FileTransfer */; };
+		840DD52A2F963646007D7F0A /* ComposableArchitecture in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5292F963646007D7F0A /* ComposableArchitecture */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		840DD4DF2F962DE0007D7F0A /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -52,6 +58,9 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				840DD5282F96363C007D7F0A /* SotoS3FileTransfer in Frameworks */,
+				840DD5262F963633007D7F0A /* SotoS3 in Frameworks */,
+				840DD52A2F963646007D7F0A /* ComposableArchitecture in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -78,6 +87,7 @@
 				840DD4D32F962DDE007D7F0A /* Drift */,
 				840DD4E12F962DE0007D7F0A /* DriftTests */,
 				840DD4EB2F962DE0007D7F0A /* DriftUITests */,
+				840DD5242F963633007D7F0A /* Frameworks */,
 				840DD4D22F962DDE007D7F0A /* Products */,
 			);
 			sourceTree = "<group>";
@@ -90,6 +100,13 @@
 				840DD4E82F962DE0007D7F0A /* DriftUITests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		840DD5242F963633007D7F0A /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			name = Frameworks;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -112,6 +129,9 @@
 			);
 			name = Drift;
 			packageProductDependencies = (
+				840DD5252F963633007D7F0A /* SotoS3 */,
+				840DD5272F96363C007D7F0A /* SotoS3FileTransfer */,
+				840DD5292F963646007D7F0A /* ComposableArchitecture */,
 			);
 			productName = Drift;
 			productReference = 840DD4D12F962DDE007D7F0A /* Drift.app */;
@@ -195,6 +215,11 @@
 			);
 			mainGroup = 840DD4C82F962DDE007D7F0A;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				840DD5212F963529007D7F0A /* XCRemoteSwiftPackageReference "soto" */,
+				840DD5222F963552007D7F0A /* XCRemoteSwiftPackageReference "soto-s3-file-transfer" */,
+				840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 840DD4D22F962DDE007D7F0A /* Products */;
 			projectDirPath = "";
@@ -395,8 +420,18 @@
 				DEVELOPMENT_TEAM = 9Z65X457UL;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_USER_SELECTED_FILES = readonly;
+				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
+				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
+				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
+				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
+				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
+				ENABLE_RESOURCE_ACCESS_LOCATION = NO;
+				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
+				ENABLE_RESOURCE_ACCESS_USB = NO;
+				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
@@ -439,8 +474,18 @@
 				DEVELOPMENT_TEAM = 9Z65X457UL;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
+				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
-				ENABLE_USER_SELECTED_FILES = readonly;
+				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
+				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
+				ENABLE_RESOURCE_ACCESS_CALENDARS = NO;
+				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
+				ENABLE_RESOURCE_ACCESS_CONTACTS = NO;
+				ENABLE_RESOURCE_ACCESS_LOCATION = NO;
+				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
+				ENABLE_RESOURCE_ACCESS_USB = NO;
+				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
@@ -615,6 +660,51 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		840DD5212F963529007D7F0A /* XCRemoteSwiftPackageReference "soto" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/soto-project/soto";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 7.13.0;
+			};
+		};
+		840DD5222F963552007D7F0A /* XCRemoteSwiftPackageReference "soto-s3-file-transfer" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/soto-project/soto-s3-file-transfer";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 2.3.0;
+			};
+		};
+		840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/pointfreeco/swift-composable-architecture";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.25.5;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		840DD5252F963633007D7F0A /* SotoS3 */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 840DD5212F963529007D7F0A /* XCRemoteSwiftPackageReference "soto" */;
+			productName = SotoS3;
+		};
+		840DD5272F96363C007D7F0A /* SotoS3FileTransfer */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 840DD5222F963552007D7F0A /* XCRemoteSwiftPackageReference "soto-s3-file-transfer" */;
+			productName = SotoS3FileTransfer;
+		};
+		840DD5292F963646007D7F0A /* ComposableArchitecture */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */;
+			productName = ComposableArchitecture;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 840DD4C92F962DDE007D7F0A /* Project object */;
 }
