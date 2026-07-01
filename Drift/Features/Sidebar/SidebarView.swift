@@ -10,22 +10,23 @@ import SwiftUI
 struct SidebarView: View {
     @Bindable var connectionStore: ConnectionStore
     var browserState: BrowserState
+    @Bindable var localBrowserState: LocalBrowserState
     @State private var showAddS3Connection = false
     @State private var showAddSFTPConnection = false
     @State private var editingS3Connection: S3Connection?
     @State private var editingSFTPConnection: SFTPConnection?
+    @State private var localPaneHeight: CGFloat = 200
 
     var body: some View {
-        List(selection: Binding(
-            get: { browserState.activeConnectionID },
-            set: { _ in }
-        )) {
-            s3Section
-            sftpSection
-            bookmarksSection
-        }
-        .listStyle(.sidebar)
-        .toolbar {
+        connectionsList
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    SidebarDragDivider(height: $localPaneHeight)
+                    localFilesPane
+                        .frame(height: localPaneHeight)
+                }
+            }
+            .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
                     Button("S3 Connection") {
@@ -56,6 +57,41 @@ struct SidebarView: View {
                 connectionStore: connectionStore,
                 existingConnection: connection
             )
+        }
+    }
+
+    // MARK: - Connections List
+
+    @ViewBuilder
+    private var connectionsList: some View {
+        List(selection: Binding(
+            get: { browserState.activeConnectionID },
+            set: { _ in }
+        )) {
+            s3Section
+            sftpSection
+            bookmarksSection
+        }
+        .listStyle(.sidebar)
+    }
+
+    // MARK: - Local Files Pane
+
+    @ViewBuilder
+    private var localFilesPane: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Local Files", systemImage: "internaldrive")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+
+            Divider()
+
+            LocalFileBrowserView(state: localBrowserState)
         }
     }
 
@@ -203,12 +239,14 @@ struct SidebarView: View {
     private func connectToSFTP(_ connection: SFTPConnection) {
         do {
             let credential = try KeychainService.loadSecretKey(for: connection.id, serviceType: .sftp)
-            print("[SFTP Debug] Keychain loaded credential for \(connection.id), length: \(credential.count)")
             Task { await browserState.connect(to: connection, credential: credential) }
         } catch {
-            print("[SFTP Debug] Keychain load FAILED for \(connection.id): \(error)")
-            print("[SFTP Debug] Connecting with empty credential as fallback")
-            Task { await browserState.connect(to: connection, credential: "") }
+            if connection.authMethod == .privateKey {
+                // Private key auth may not need a passphrase
+                Task { await browserState.connect(to: connection, credential: "") }
+            } else {
+                browserState.error = "Failed to load SFTP credentials: \(error.localizedDescription)"
+            }
         }
     }
 
@@ -217,6 +255,7 @@ struct SidebarView: View {
             Task { await browserState.disconnect() }
         }
         try? KeychainService.deleteSecretKey(for: connection.id, serviceType: .sftp)
+        SFTPService.clearKnownHostKey(host: connection.host, port: connection.port)
         connectionStore.deleteByID(connection.id)
     }
 }
@@ -255,7 +294,7 @@ struct SFTPConnectionRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: isConnected ? "server.rack" : "server.rack")
+            Image(systemName: isConnected ? "server.rack.fill" : "server.rack")
                 .foregroundStyle(isConnected ? .green : .secondary)
                 .font(.title3)
 
@@ -270,5 +309,43 @@ struct SFTPConnectionRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+// MARK: - Draggable Divider
+
+struct SidebarDragDivider: View {
+    @Binding var height: CGFloat
+    @State private var dragStartHeight: CGFloat?
+
+    var body: some View {
+        Rectangle()
+            .fill(Color(nsColor: .separatorColor))
+            .frame(height: 1)
+            .overlay {
+                Color.clear
+                    .frame(height: 8)
+                    .contentShape(Rectangle())
+                    .onHover { hovering in
+                        if hovering {
+                            NSCursor.resizeUpDown.push()
+                        } else {
+                            NSCursor.pop()
+                        }
+                    }
+                    .gesture(
+                        DragGesture(minimumDistance: 1)
+                            .onChanged { value in
+                                if dragStartHeight == nil {
+                                    dragStartHeight = height
+                                }
+                                let newHeight = (dragStartHeight ?? height) - value.translation.height
+                                height = min(500, max(80, newHeight))
+                            }
+                            .onEnded { _ in
+                                dragStartHeight = nil
+                            }
+                    )
+            }
     }
 }

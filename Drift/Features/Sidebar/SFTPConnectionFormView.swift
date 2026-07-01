@@ -22,6 +22,7 @@ struct SFTPConnectionFormView: View {
     @State private var passphrase: String = ""
     @State private var initialDirectory: String = ""
 
+    @State private var isParsing = false
     @State private var isTesting = false
     @State private var testResult: String?
     @State private var testSuccess = false
@@ -68,6 +69,7 @@ struct SFTPConnectionFormView: View {
 
             TextField("Host", text: $host, prompt: Text("example.com"))
                 .onChange(of: host) { _, newValue in
+                    guard !isParsing else { return }
                     parseHostInput(newValue)
                 }
 
@@ -214,7 +216,9 @@ struct SFTPConnectionFormView: View {
 
         guard !parsedHost.isEmpty else { return }
 
-        // Apply parsed values
+        // Apply parsed values — guard against re-entrancy from onChange
+        isParsing = true
+        defer { isParsing = false }
         host = parsedHost
         if let user = parsedUser, !user.isEmpty {
             username = user
@@ -263,7 +267,8 @@ struct SFTPConnectionFormView: View {
             do {
                 try KeychainService.saveSecretKey(credential, for: conn.id, serviceType: .sftp)
             } catch {
-                print("[SFTP Debug] Keychain save FAILED: \(error)")
+                // Keychain save failed — user should still be able to save the connection
+                // but they'll need to re-enter credentials on next connect
             }
         }
 

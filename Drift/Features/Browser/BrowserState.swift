@@ -19,7 +19,11 @@ final class BrowserState {
     var currentPrefix: String?
     var pathComponents: [String] = []
     var isLoading: Bool = false
+    /// Blocking, full-pane error — only for failures that leave nothing to show (list load failed).
     var error: String?
+    /// Non-blocking, transient error for a discrete operation (delete/rename/paste/preview/share).
+    /// Rendered as a dismissible banner so a failed action doesn't wipe the still-valid file list.
+    var operationError: String?
     var showUploadPicker: Bool = false
     var showNewFolderAlert: Bool = false
     var newFolderName: String = ""
@@ -109,7 +113,9 @@ final class BrowserState {
         }
         let folders = sorted.filter { $0.isDirectory }
         let files = sorted.filter { !$0.isDirectory }
-        return sortAscending ? folders + files : folders + files.reversed()
+        return sortAscending
+            ? folders + files
+            : folders.reversed() + files.reversed()
     }
 
     // MARK: - S3 Connection
@@ -223,6 +229,7 @@ final class BrowserState {
         guard let service else { return }
         isLoading = true
         error = nil
+        operationError = nil
         searchText = ""
         selectedItemIDs = []
         selectedItem = nil
@@ -345,6 +352,7 @@ final class BrowserState {
         guard let service, let bucket = currentBucket else { return }
         isLoading = true
         error = nil
+        operationError = nil
         searchText = ""
         selectedItemIDs = []
         selectedItem = nil
@@ -388,7 +396,7 @@ final class BrowserState {
             try await service.createFolder(container: bucket, path: prefix)
             await refresh()
         } catch {
-            self.error = describeServiceError(error)
+            self.operationError = describeServiceError(error)
         }
     }
 
@@ -402,7 +410,7 @@ final class BrowserState {
             }
             selectedItemIDs.remove(item.id)
         } catch {
-            self.error = describeServiceError(error)
+            self.operationError = describeServiceError(error)
         }
     }
 
@@ -431,7 +439,7 @@ final class BrowserState {
             presignedURL = url.absoluteString
             showPresignedURLSheet = true
         } catch {
-            self.error = S3ServiceError.describe(error)
+            self.operationError = S3ServiceError.describe(error)
         }
     }
 
@@ -447,7 +455,7 @@ final class BrowserState {
             try await service.download(container: bucket, remotePath: item.id, to: tempURL, progress: nil)
             previewURL = tempURL
         } catch {
-            self.error = describeServiceError(error)
+            self.operationError = describeServiceError(error)
         }
     }
 
@@ -513,7 +521,7 @@ final class BrowserState {
             }
             await refresh()
         } catch {
-            self.error = describeServiceError(error)
+            self.operationError = describeServiceError(error)
         }
         itemToRename = nil
     }
@@ -569,7 +577,7 @@ final class BrowserState {
 
             await refresh()
         } catch {
-            self.error = describeServiceError(error)
+            self.operationError = describeServiceError(error)
         }
     }
 

@@ -128,12 +128,14 @@ final class ConnectionStore {
     var connections: [Connection] = []
 
     private let fileURL: URL
+    private let backupURL: URL
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let driftDir = appSupport.appendingPathComponent("Drift", isDirectory: true)
         try? FileManager.default.createDirectory(at: driftDir, withIntermediateDirectories: true)
         self.fileURL = driftDir.appendingPathComponent("connections.json")
+        self.backupURL = driftDir.appendingPathComponent("connections.backup.json")
         load()
     }
 
@@ -149,9 +151,23 @@ final class ConnectionStore {
 
     // MARK: - Persistence
 
+    /// Decodes a `Connection` but never throws — a single malformed/legacy entry becomes `nil`
+    /// instead of failing the whole array, so one bad record can't wipe every connection.
+    private struct FailableConnection: Decodable, Sendable {
+        let value: Connection?
+        init(from decoder: Decoder) throws {
+            value = try? Connection(from: decoder)
+        }
+    }
+
     func save() {
         do {
             let data = try JSONEncoder().encode(connections)
+            // Keep a one-generation backup so a bad write/crash/schema change can't lose everything.
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try? FileManager.default.removeItem(at: backupURL)
+                try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+            }
             try data.write(to: fileURL, options: .atomic)
         } catch {
             print("Failed to save connections: \(error)")
@@ -159,22 +175,81 @@ final class ConnectionStore {
     }
 
     func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: fileURL)
-            // Try new unified format first
-            connections = try JSONDecoder().decode([Connection].self, from: data)
-        } catch {
-            // Fall back: migrate old [S3Connection] format
-            do {
-                let data = try Data(contentsOf: fileURL)
-                let legacy = try JSONDecoder().decode([S3Connection].self, from: data)
-                connections = legacy.map { .s3($0) }
-                save() // Re-save in new format
-            } catch {
-                print("Failed to load connections: \(error)")
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let data = try? Data(contentsOf: fileURL) else { return }
+
+        // 1. Normal path: strict unified format.
+        if let decoded = try? JSONDecoder().decode([Connection].self, from: data) {
+            connections = decoded
+            return
+        }
+
+        // 2. Migrate the original flat [S3Connection] format.
+        if let legacy = try? JSONDecoder().decode([S3Connection].self, from: data) {
+            connections = legacy.map { .s3($0) }
+            save()
+            return
+        }
+
+        // 3. Last resort: recover whatever entries are still valid instead of losing all of them.
+        if let wrapped = try? JSONDecoder().decode([FailableConnection].self, from: data) {
+            let recovered = wrapped.compactMap(\.value)
+            if !recovered.isEmpty {
+                connections = recovered
+                save() // rewrite cleanly, dropping only the unrecoverable entries
+            } else {
+                // Nothing decoded but the file is non-empty — DON'T overwrite it, so the data
+                // stays on disk for manual recovery instead of being silently destroyed.
+                print("ConnectionStore: could not decode any of \(wrapped.count) stored connections; leaving file intact.")
             }
         }
+    }
+
+    // MARK: - Export / Import (portable backup)
+
+    /// A self-contained backup of every connection and its secret. Import restores connections even
+    /// after a reinstall, a re-signed build, or moving to another Mac.
+    struct ExportBundle: Codable, Sendable {
+        var version: Int = 1
+        var connections: [Connection]
+        /// connectionID.uuidString → secret (S3 secret key or SFTP password/passphrase).
+        var secrets: [String: String]
+    }
+
+    private func serviceType(for connection: Connection) -> KeychainServiceType {
+        connection.connectionType == .sftp ? .sftp : .s3
+    }
+
+    func exportData() throws -> Data {
+        var secrets: [String: String] = [:]
+        for connection in connections {
+            if let secret = try? KeychainService.loadSecretKey(for: connection.id, serviceType: serviceType(for: connection)) {
+                secrets[connection.id.uuidString] = secret
+            }
+        }
+        let bundle = ExportBundle(connections: connections, secrets: secrets)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(bundle)
+    }
+
+    /// Imports a bundle, merging by connection id (existing entries are updated). Secrets are written
+    /// back into the Data Protection keychain.
+    @discardableResult
+    func importData(_ data: Data) throws -> Int {
+        let bundle = try JSONDecoder().decode(ExportBundle.self, from: data)
+        for connection in bundle.connections {
+            if let index = connections.firstIndex(where: { $0.id == connection.id }) {
+                connections[index] = connection
+            } else {
+                connections.append(connection)
+            }
+            if let secret = bundle.secrets[connection.id.uuidString] {
+                try? KeychainService.saveSecretKey(secret, for: connection.id, serviceType: serviceType(for: connection))
+            }
+        }
+        save()
+        return bundle.connections.count
     }
 
     // MARK: - S3 CRUD

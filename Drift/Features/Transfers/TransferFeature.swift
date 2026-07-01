@@ -46,8 +46,29 @@ nonisolated struct TransferFeature: Reducer, Sendable {
         case updateMaxConcurrent(Int)
         case transferProgressUpdated(id: UUID, progress: Double, bytesTransferred: Int64)
         case transferCompleted(id: UUID)
-        case transferFailed(id: UUID, error: String)
+        case transferFailed(id: UUID, error: String, retryable: Bool)
         case transferStarted(id: UUID)
+    }
+
+    /// Forwards throttled progress from the transfer callback stream. One task per transfer
+    /// instead of one unstructured `Task` per 32 KB chunk. Emits on ≥1% change (plus final 100%).
+    private static func forwardProgress(
+        _ stream: AsyncStream<Double>,
+        id: UUID,
+        totalBytes: Int64,
+        send: Send<Action>
+    ) async {
+        var last = -1.0
+        for await p in stream {
+            if p - last >= 0.01 || p >= 1.0 {
+                last = p
+                await send(.transferProgressUpdated(
+                    id: id,
+                    progress: p,
+                    bytesTransferred: Int64(p * Double(totalBytes))
+                ))
+            }
+        }
     }
 
     nonisolated func reduce(into state: inout State, action: Action) -> Effect<Action> {
@@ -151,12 +172,12 @@ nonisolated struct TransferFeature: Reducer, Sendable {
                 .run { _ in await TransferLogStore.shared.append(entry) }
             )
 
-        case let .transferFailed(id, error):
+        case let .transferFailed(id, error, retryable):
             guard let index = state.transfers.index(id: id) else { return .send(.startNext) }
             state.transfers[index].error = error
 
-            // Auto-retry with exponential backoff
-            if state.transfers[index].canRetry {
+            // Auto-retry transient failures with exponential backoff; permanent errors fail fast.
+            if retryable && state.transfers[index].canRetry {
                 state.transfers[index].retryCount += 1
                 state.transfers[index].status = .queued
                 state.transfers[index].progress = 0
@@ -197,39 +218,44 @@ nonisolated struct TransferFeature: Reducer, Sendable {
 
             return .run { send in
                 guard let service = await ServiceRegistry.shared.service(for: connectionID) else {
-                    await send(.transferFailed(id: transferID, error: "No active connection for transfer"))
+                    await send(.transferFailed(id: transferID, error: "No active connection for transfer", retryable: false))
                     return
                 }
+
+                // Throttled progress: the service reports once per 32 KB chunk. Funnel those through
+                // an AsyncStream and forward at most ~1%-steps from a single task, instead of spawning
+                // one unstructured Task per chunk (thousands per file, arriving out of order).
+                let (stream, continuation) = AsyncStream<Double>.makeStream()
+                let progress: @Sendable (Double) -> Void = { continuation.yield($0) }
+                async let forwarding: Void = Self.forwardProgress(stream, id: transferID, totalBytes: totalBytes, send: send)
 
                 do {
                     switch direction {
                     case .upload:
-                        try await service.upload(localURL: localURL, container: container, remotePath: remotePath) { progressValue in
-                            let bytes = Int64(progressValue * Double(totalBytes))
-                            Task {
-                                await send(.transferProgressUpdated(id: transferID, progress: progressValue, bytesTransferred: bytes))
-                            }
-                        }
-                        await send(.transferCompleted(id: transferID))
+                        try await service.upload(localURL: localURL, container: container, remotePath: remotePath, progress: progress)
                     case .download:
-                        try await service.download(container: container, remotePath: remotePath, to: localURL) { progressValue in
-                            let bytes = Int64(progressValue * Double(totalBytes))
-                            Task {
-                                await send(.transferProgressUpdated(id: transferID, progress: progressValue, bytesTransferred: bytes))
-                            }
-                        }
-                        await send(.transferCompleted(id: transferID))
+                        try await service.download(container: container, remotePath: remotePath, to: localURL, progress: progress)
                     }
+                    continuation.finish()
+                    await forwarding
+                    await send(.transferCompleted(id: transferID))
                 } catch is CancellationError {
-                    // Intentional pause/cancel — do nothing
+                    continuation.finish()
+                    await forwarding
+                    // Intentional pause/cancel — do nothing else.
                 } catch {
+                    continuation.finish()
+                    await forwarding
                     let errorDesc: String
+                    let retryable: Bool
                     if let connType = await ServiceRegistry.shared.connectionType(for: connectionID), connType == .sftp {
                         errorDesc = SFTPService.describeError(error)
+                        retryable = SFTPService.isTransient(error)
                     } else {
                         errorDesc = S3ServiceError.describe(error)
+                        retryable = true
                     }
-                    await send(.transferFailed(id: transferID, error: errorDesc))
+                    await send(.transferFailed(id: transferID, error: errorDesc, retryable: retryable))
                 }
             }
             .cancellable(id: transferID)

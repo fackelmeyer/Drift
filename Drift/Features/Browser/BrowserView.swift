@@ -5,11 +5,12 @@ import UniformTypeIdentifiers
 
 struct BrowserView: View {
     @Bindable var state: BrowserState
+    var localBrowserState: LocalBrowserState
     let transferStore: StoreOf<TransferFeature>
 
     var body: some View {
         browserContent
-            .modifier(BrowserDialogsModifier(state: state, transferStore: transferStore))
+            .modifier(BrowserDialogsModifier(state: state, localBrowserState: localBrowserState, transferStore: transferStore))
     }
 
     @ViewBuilder
@@ -21,6 +22,10 @@ struct BrowserView: View {
                     .padding(.vertical, 6)
                     .background(.bar)
                 Divider()
+            }
+
+            if let opError = state.operationError {
+                OperationErrorBanner(message: opError) { state.operationError = nil }
             }
 
             if state.isLoading {
@@ -35,7 +40,7 @@ struct BrowserView: View {
                     state.showUploadPicker = true
                 }
             } else {
-                FileTableView(state: state, transferStore: transferStore)
+                FileTableView(state: state, localBrowserState: localBrowserState, transferStore: transferStore)
             }
         }
     }
@@ -46,6 +51,7 @@ struct BrowserView: View {
 /// Bundles all alerts, sheets, and overlays to keep BrowserView body lean for the type checker.
 struct BrowserDialogsModifier: ViewModifier {
     @Bindable var state: BrowserState
+    var localBrowserState: LocalBrowserState
     let transferStore: StoreOf<TransferFeature>
 
     func body(content: Content) -> some View {
@@ -150,28 +156,34 @@ struct BreadcrumbBar: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Button {
-                Task { await state.loadBuckets() }
-            } label: {
-                Image(systemName: state.isSFTP ? "server.rack" : "tray.2.fill")
-                    .font(.caption)
-            }
-            .buttonStyle(.plain)
+            // Path can grow arbitrarily deep — scroll it horizontally instead of pushing the
+            // trailing sort controls off-screen.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    Button {
+                        Task { await state.loadBuckets() }
+                    } label: {
+                        Image(systemName: state.isSFTP ? "server.rack" : "tray.2.fill")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
 
-            ForEach(Array(state.pathComponents.enumerated()), id: \.offset) { index, component in
-                Image(systemName: "chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                    ForEach(Array(state.pathComponents.enumerated()), id: \.offset) { index, component in
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
 
-                Button(component) {
-                    Task { await state.navigateToPathComponent(at: index) }
+                        Button(component) {
+                            Task { await state.navigateToPathComponent(at: index) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.callout)
+                        .fontWeight(index == state.pathComponents.count - 1 ? .semibold : .regular)
+                    }
                 }
-                .buttonStyle(.plain)
-                .font(.callout)
-                .fontWeight(index == state.pathComponents.count - 1 ? .semibold : .regular)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             if state.currentBucket != nil {
                 Button {
@@ -207,7 +219,9 @@ struct BreadcrumbBar: View {
 
 struct FileTableView: View {
     @Bindable var state: BrowserState
+    var localBrowserState: LocalBrowserState
     let transferStore: StoreOf<TransferFeature>
+    @FocusState private var tableFocused: Bool
 
     var body: some View {
         tableWithModifiers
@@ -215,12 +229,17 @@ struct FileTableView: View {
 
     private var tableWithModifiers: some View {
         baseTable
+            // Keep first-responder focus on the table so arrow-key navigation, type-select, and the
+            // key handlers below keep working after every navigation/refresh (which reloads `items`).
+            .focused($tableFocused)
+            .onAppear { tableFocused = true }
+            .onChange(of: state.items) { _, _ in tableFocused = true }
             .dropDestination(for: URL.self) { urls, _ in
                 handleDropUpload(urls)
                 return true
             }
             .contextMenu(forSelectionType: String.self) { ids in
-                FileContextMenu(state: state, selectedIDs: ids)
+                FileContextMenu(state: state, localBrowserState: localBrowserState, transferStore: transferStore, selectedIDs: ids)
             } primaryAction: { ids in
                 handlePrimaryAction(ids)
             }
@@ -231,7 +250,11 @@ struct FileTableView: View {
             }
             .onKeyPress(.return) { handleReturnKey() }
             .onKeyPress(.space) { handleSpaceKey() }
-            .onKeyPress(.delete) { handleDeleteKey() }
+            // `.onDeleteCommand` is the idiomatic macOS list-delete (Backspace / Edit▸Delete);
+            // `.deleteForward` additionally catches the literal "Entf"/⌦ key. Finder's ⌘⌫ lives in
+            // the app's Edit menu (DriftApp.commands).
+            .onDeleteCommand { deleteSelection() }
+            .onKeyPress(.deleteForward) { handleDeleteKey() }
     }
 
     private var baseTable: some View {
@@ -310,6 +333,11 @@ struct FileTableView: View {
         return .ignored
     }
 
+    private func deleteSelection() {
+        let selected = state.items.filter { state.selectedItemIDs.contains($0.id) }
+        if !selected.isEmpty { state.confirmDelete(selected) }
+    }
+
     // MARK: - Navigation
 
     private func navigateToItem(_ item: RemoteItem) async {
@@ -331,7 +359,10 @@ struct FileTableView: View {
 
         let destinationURL: URL
 
-        if let defaultFolder = AppSettings.shared.defaultDownloadFolder {
+        if let localDir = localBrowserState.currentDirectory {
+            _ = localDir.startAccessingSecurityScopedResource()
+            destinationURL = localDir.appendingPathComponent(item.name)
+        } else if let defaultFolder = AppSettings.shared.defaultDownloadFolder {
             _ = defaultFolder.startAccessingSecurityScopedResource()
             destinationURL = defaultFolder.appendingPathComponent(item.name)
         } else {
@@ -383,6 +414,8 @@ struct FileTableView: View {
 
 struct FileContextMenu: View {
     var state: BrowserState
+    var localBrowserState: LocalBrowserState
+    let transferStore: StoreOf<TransferFeature>
     let selectedIDs: Set<String>
 
     var body: some View {
@@ -420,7 +453,7 @@ struct FileContextMenu: View {
             if item.isTextEditable {
                 Button("Edit") { Task { await state.editItem(item) } }
             }
-            Button("Download…") { /* handled by parent */ }
+            Button("Download…") { downloadItem(item) }
             if state.canGeneratePresignedURL {
                 Divider()
                 Button("Share Link…") { Task { await state.generatePresignedURL(for: item) } }
@@ -451,6 +484,32 @@ struct FileContextMenu: View {
         }
     }
 
+    private func downloadItem(_ item: RemoteItem) {
+        guard let bucket = state.currentBucket,
+              let connectionID = state.activeConnectionID else { return }
+
+        let destinationURL: URL
+
+        if let localDir = localBrowserState.currentDirectory {
+            _ = localDir.startAccessingSecurityScopedResource()
+            destinationURL = localDir.appendingPathComponent(item.name)
+        } else if let defaultFolder = AppSettings.shared.defaultDownloadFolder {
+            _ = defaultFolder.startAccessingSecurityScopedResource()
+            destinationURL = defaultFolder.appendingPathComponent(item.name)
+        } else {
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = item.name
+            panel.canCreateDirectories = true
+            guard panel.runModal() == .OK, let url = panel.url else { return }
+            destinationURL = url
+        }
+
+        transferStore.send(.queueDownload(
+            connectionID: connectionID, container: bucket,
+            remotePath: item.id, destination: destinationURL, totalBytes: item.size ?? 0
+        ))
+    }
+
     @ViewBuilder
     private func clipboardMenu(for items: [RemoteItem]) -> some View {
         Button("Copy") {
@@ -463,6 +522,40 @@ struct FileContextMenu: View {
         }
         if state.clipboard != nil {
             Button("Paste") { Task { await state.paste() } }
+        }
+    }
+}
+
+// MARK: - Operation Error Banner
+
+/// Transient, dismissible banner for a failed discrete operation. Auto-dismisses after a few
+/// seconds and never replaces the file list (unlike the full-pane `BrowserErrorView`).
+struct OperationErrorBanner: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.callout)
+                .lineLimit(2)
+                .textSelection(.enabled)
+            Spacer(minLength: 8)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark.circle.fill")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.orange.opacity(0.12))
+        .task(id: message) {
+            try? await Task.sleep(for: .seconds(6))
+            onDismiss()
         }
     }
 }

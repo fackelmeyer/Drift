@@ -29,151 +29,127 @@ enum KeychainServiceType: String, Sendable {
     case sftp = "com.drift.sftpcredentials"
 }
 
+/// Secure credential storage.
+///
+/// Secrets live in the **Data Protection keychain** (`kSecUseDataProtectionKeychain`). Its items are
+/// scoped to the app's keychain access group (`<TeamID>.pottbrock.Drift`, declared via the
+/// `keychain-access-groups` entitlement), which stays stable across app updates and re-signing as
+/// long as the Team ID is unchanged.
+///
+/// The older *file-based* (login) keychain scopes items to the app's exact code signature, so its
+/// items become unreadable the moment the app is rebuilt/re-signed — that is why previously saved
+/// credentials appeared to vanish after replacing the app. We only ever *read* the legacy keychain
+/// now, to transparently migrate any still-readable secrets into the Data Protection keychain.
 enum KeychainService: Sendable {
 
-    // MARK: - Save Secret Access Key
+    // MARK: - Query Builders
 
-    static func saveSecretKey(_ secret: String, for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws {
-        let service = serviceType.rawValue
-        guard let data = secret.data(using: .utf8) else {
-            throw KeychainError.invalidData
-        }
-
-        // Try Data Protection keychain first, fall back to legacy if it fails (-34018 etc.)
-        let dpStatus = saveToKeychain(data: data, service: service, account: connectionID.uuidString, useDataProtection: true)
-        if dpStatus == errSecSuccess { return }
-
-        // Fallback to legacy keychain
-        let legacyStatus = saveToKeychain(data: data, service: service, account: connectionID.uuidString, useDataProtection: false)
-        guard legacyStatus == errSecSuccess else {
-            throw KeychainError.unexpectedStatus(legacyStatus)
-        }
-    }
-
-    private static func saveToKeychain(data: Data, service: String, account: String, useDataProtection: Bool) -> OSStatus {
+    private static func baseQuery(service: String, account: String, dataProtection: Bool) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data
+            kSecAttrAccount as String: account
         ]
-        if useDataProtection {
-            query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        if dataProtection {
             query[kSecUseDataProtectionKeychain as String] = true
         }
-
-        let status = SecItemAdd(query as CFDictionary, nil)
-
-        if status == errSecDuplicateItem {
-            var updateQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: account
-            ]
-            if useDataProtection {
-                updateQuery[kSecUseDataProtectionKeychain as String] = true
-            }
-            let attributes: [String: Any] = [kSecValueData as String: data]
-            return SecItemUpdate(updateQuery as CFDictionary, attributes as CFDictionary)
-        }
-
-        return status
+        return query
     }
 
-    // MARK: - Load Secret Access Key
+    // MARK: - Save
+
+    static func saveSecretKey(_ secret: String, for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws {
+        guard let data = secret.data(using: .utf8) else { throw KeychainError.invalidData }
+        try saveToDataProtection(data: data, service: serviceType.rawValue, account: connectionID.uuidString)
+    }
+
+    private static func saveToDataProtection(data: Data, service: String, account: String) throws {
+        var addQuery = baseQuery(service: service, account: account, dataProtection: true)
+        addQuery[kSecValueData as String] = data
+        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+
+        var status = SecItemAdd(addQuery as CFDictionary, nil)
+
+        if status == errSecDuplicateItem {
+            let attributes: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            ]
+            status = SecItemUpdate(
+                baseQuery(service: service, account: account, dataProtection: true) as CFDictionary,
+                attributes as CFDictionary
+            )
+        }
+
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+
+        // Data Protection is now the source of truth — remove any stale legacy duplicate.
+        _ = SecItemDelete(baseQuery(service: service, account: account, dataProtection: false) as CFDictionary)
+    }
+
+    // MARK: - Load (with one-time legacy migration)
 
     static func loadSecretKey(for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws -> String {
         let service = serviceType.rawValue
-        // Try data protection keychain first
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: connectionID.uuidString,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecUseDataProtectionKeychain as String: true
-        ]
+        let account = connectionID.uuidString
+
+        if let secret = readSecret(service: service, account: account, dataProtection: true) {
+            return secret
+        }
+
+        // Fall back to the legacy keychain and, if still readable, migrate it into Data Protection
+        // so it survives the next rebuild/re-sign.
+        if let legacy = readSecret(service: service, account: account, dataProtection: false) {
+            if let data = legacy.data(using: .utf8) {
+                try? saveToDataProtection(data: data, service: service, account: account)
+            }
+            return legacy
+        }
+
+        throw KeychainError.itemNotFound
+    }
+
+    private static func readSecret(service: String, account: String, dataProtection: Bool) -> String? {
+        var query = baseQuery(service: service, account: account, dataProtection: dataProtection)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         var result: AnyObject?
-        var status = SecItemCopyMatching(query as CFDictionary, &result)
-
-        if status == errSecItemNotFound {
-            // Fall back to legacy keychain for migration from pre-data-protection saves
-            let legacyQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: connectionID.uuidString,
-                kSecReturnData as String: true,
-                kSecMatchLimit as String: kSecMatchLimitOne
-            ]
-            status = SecItemCopyMatching(legacyQuery as CFDictionary, &result)
-        }
-
-        guard status == errSecSuccess else {
-            if status == errSecItemNotFound {
-                throw KeychainError.itemNotFound
-            }
-            throw KeychainError.unexpectedStatus(status)
-        }
-
-        guard let data = result as? Data,
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess,
+              let data = result as? Data,
               let secret = String(data: data, encoding: .utf8) else {
-            throw KeychainError.invalidData
+            return nil
         }
-
         return secret
     }
 
-    // MARK: - Delete Secret Access Key
+    // MARK: - Delete
 
     static func deleteSecretKey(for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws {
         let service = serviceType.rawValue
-        // Delete from data protection keychain
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: connectionID.uuidString,
-            kSecUseDataProtectionKeychain as String: true
-        ]
-        let status = SecItemDelete(query as CFDictionary)
+        let account = connectionID.uuidString
 
-        // Also clean up legacy keychain entry if it exists
-        let legacyQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: connectionID.uuidString
-        ]
-        let legacyStatus = SecItemDelete(legacyQuery as CFDictionary)
+        let dpStatus = SecItemDelete(baseQuery(service: service, account: account, dataProtection: true) as CFDictionary)
+        let legacyStatus = SecItemDelete(baseQuery(service: service, account: account, dataProtection: false) as CFDictionary)
 
-        guard status == errSecSuccess || status == errSecItemNotFound
-           || legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound else {
-            throw KeychainError.unexpectedStatus(status)
+        let ok: (OSStatus) -> Bool = { $0 == errSecSuccess || $0 == errSecItemNotFound }
+        guard ok(dpStatus) && ok(legacyStatus) else {
+            throw KeychainError.unexpectedStatus(dpStatus == errSecSuccess ? legacyStatus : dpStatus)
         }
     }
 
-    // MARK: - Check if Secret Exists
+    // MARK: - Existence
 
     static func hasSecretKey(for connectionID: UUID, serviceType: KeychainServiceType = .s3) -> Bool {
         let service = serviceType.rawValue
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: connectionID.uuidString,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-            kSecUseDataProtectionKeychain as String: true
-        ]
+        let account = connectionID.uuidString
 
-        var status = SecItemCopyMatching(query as CFDictionary, nil)
-        if status == errSecItemNotFound {
-            // Check legacy keychain too
-            let legacyQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: connectionID.uuidString,
-                kSecMatchLimit as String: kSecMatchLimitOne
-            ]
-            status = SecItemCopyMatching(legacyQuery as CFDictionary, nil)
+        for dataProtection in [true, false] {
+            var query = baseQuery(service: service, account: account, dataProtection: dataProtection)
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+            if SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess { return true }
         }
-        return status == errSecSuccess
+        return false
     }
 }

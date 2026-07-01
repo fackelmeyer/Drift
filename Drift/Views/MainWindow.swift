@@ -2,26 +2,30 @@ import SwiftUI
 import ComposableArchitecture
 
 struct MainWindow: View {
-    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @Bindable var connectionStore: ConnectionStore
     @Bindable var browserState: BrowserState
+    @Bindable var localBrowserState: LocalBrowserState
     let transferStore: StoreOf<TransferFeature>
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView(
                 connectionStore: connectionStore,
-                browserState: browserState
+                browserState: browserState,
+                localBrowserState: localBrowserState
             )
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 260, max: 350)
         } content: {
             BrowserView(
                 state: browserState,
+                localBrowserState: localBrowserState,
                 transferStore: transferStore
             )
-            .navigationSplitViewColumnWidth(min: 300, ideal: 500)
+            .navigationSplitViewColumnWidth(min: 340, ideal: 440)
         } detail: {
             DetailView(selectedItem: browserState.selectedItem, browserState: browserState)
+                .navigationSplitViewColumnWidth(min: 260, ideal: 320)
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
@@ -30,7 +34,9 @@ struct MainWindow: View {
         }
         .navigationTitle(browserState.currentBucket ?? "Drift")
         .navigationSubtitle(browserState.currentPrefix ?? "")
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            // Inset (not overlay) so the file list resizes to sit ABOVE the panel — the bottom
+            // rows stay reachable and scrollable instead of being hidden behind it.
             if transferStore.showTransferPanel {
                 TransferListView(store: transferStore)
                     .frame(height: 200)
@@ -57,7 +63,6 @@ struct MainWindow: View {
         } label: {
             Label("Refresh", systemImage: "arrow.clockwise")
         }
-        .keyboardShortcut("r")
 
         Button {
             browserState.showNewFolderAlert = true

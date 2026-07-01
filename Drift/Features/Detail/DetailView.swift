@@ -133,10 +133,10 @@ struct DetailView: View {
                     }
                 }
 
-                if browserState?.isS3 == true {
+                if browserState?.isS3 == true, let bucket = browserState?.currentBucket {
                     Button {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("s3://\(item.id)", forType: .string)
+                        NSPasteboard.general.setString("s3://\(bucket)/\(item.id)", forType: .string)
                     } label: {
                         Label("Copy S3 URI", systemImage: "doc.on.doc")
                     }
