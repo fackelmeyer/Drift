@@ -37,9 +37,14 @@ enum KeychainServiceType: String, Sendable {
 /// long as the Team ID is unchanged.
 ///
 /// The older *file-based* (login) keychain scopes items to the app's exact code signature, so its
-/// items become unreadable the moment the app is rebuilt/re-signed — that is why previously saved
-/// credentials appeared to vanish after replacing the app. We only ever *read* the legacy keychain
-/// now, to transparently migrate any still-readable secrets into the Data Protection keychain.
+/// items can become unreadable after the app is rebuilt/re-signed — that is why previously saved
+/// credentials appeared to vanish after replacing the app.
+///
+/// The Data Protection keychain is only *authorized* when the app is signed with a provisioning
+/// profile (Keychain Sharing capability). With plain personal signing it is unavailable, so we fall
+/// back to the login keychain — writing there via delete-then-add so a stale item from an earlier
+/// signature can't block re-entering a password. Reads try Data Protection first, then legacy, and
+/// promote any legacy hit into Data Protection when that store is available.
 enum KeychainService: Sendable {
 
     // MARK: - Query Builders
@@ -60,31 +65,28 @@ enum KeychainService: Sendable {
 
     static func saveSecretKey(_ secret: String, for connectionID: UUID, serviceType: KeychainServiceType = .s3) throws {
         guard let data = secret.data(using: .utf8) else { throw KeychainError.invalidData }
-        try saveToDataProtection(data: data, service: serviceType.rawValue, account: connectionID.uuidString)
+        let service = serviceType.rawValue
+        let account = connectionID.uuidString
+
+        // Prefer the Data Protection keychain (stable across re-signs) when it is authorized;
+        // otherwise fall back to the login keychain so saving still works with personal signing.
+        if upsert(data: data, service: service, account: account, dataProtection: true) == errSecSuccess {
+            _ = SecItemDelete(baseQuery(service: service, account: account, dataProtection: false) as CFDictionary)
+            return
+        }
+        let status = upsert(data: data, service: service, account: account, dataProtection: false)
+        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
     }
 
-    private static func saveToDataProtection(data: Data, service: String, account: String) throws {
-        var addQuery = baseQuery(service: service, account: account, dataProtection: true)
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-
-        var status = SecItemAdd(addQuery as CFDictionary, nil)
-
-        if status == errSecDuplicateItem {
-            let attributes: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            ]
-            status = SecItemUpdate(
-                baseQuery(service: service, account: account, dataProtection: true) as CFDictionary,
-                attributes as CFDictionary
-            )
-        }
-
-        guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
-
-        // Data Protection is now the source of truth — remove any stale legacy duplicate.
-        _ = SecItemDelete(baseQuery(service: service, account: account, dataProtection: false) as CFDictionary)
+    /// Write-or-replace: delete any existing item — including a stale one left by a previous app
+    /// signature that we can no longer read or update — then add fresh. Avoids `errSecDuplicateItem`
+    /// and ACL-update failures when re-entering a password after a rebuild.
+    private static func upsert(data: Data, service: String, account: String, dataProtection: Bool) -> OSStatus {
+        _ = SecItemDelete(baseQuery(service: service, account: account, dataProtection: dataProtection) as CFDictionary)
+        var query = baseQuery(service: service, account: account, dataProtection: dataProtection)
+        query[kSecValueData as String] = data
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        return SecItemAdd(query as CFDictionary, nil)
     }
 
     // MARK: - Load (with one-time legacy migration)
@@ -100,9 +102,8 @@ enum KeychainService: Sendable {
         // Fall back to the legacy keychain and, if still readable, migrate it into Data Protection
         // so it survives the next rebuild/re-sign.
         if let legacy = readSecret(service: service, account: account, dataProtection: false) {
-            if let data = legacy.data(using: .utf8) {
-                try? saveToDataProtection(data: data, service: service, account: account)
-            }
+            // Promote into Data Protection when that store is available, so it survives the next rebuild.
+            try? saveSecretKey(legacy, for: connectionID, serviceType: serviceType)
             return legacy
         }
 
