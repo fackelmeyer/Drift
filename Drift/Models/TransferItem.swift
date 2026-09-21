@@ -28,6 +28,8 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
     let startedAt: Date
     var retryCount: Int
     let maxRetries: Int
+    /// Set when this transfer belongs to a multi-file download (see `TransferGroup`).
+    let groupID: UUID?
 
     var canRetry: Bool { retryCount < maxRetries }
 
@@ -45,7 +47,8 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
         error: String? = nil,
         startedAt: Date = .now,
         retryCount: Int = 0,
-        maxRetries: Int = 3
+        maxRetries: Int = 3,
+        groupID: UUID? = nil
     ) {
         self.id = id
         self.connectionID = connectionID
@@ -61,6 +64,7 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
         self.startedAt = startedAt
         self.retryCount = retryCount
         self.maxRetries = maxRetries
+        self.groupID = groupID
     }
 
     var displayName: String {

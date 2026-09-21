@@ -229,6 +229,39 @@ actor S3Service {
         return items
     }
 
+    /// Recursively list every object under a prefix (no delimiter). Used for folder downloads.
+    func listAllObjects(bucket: String, prefix: String) async throws -> [RemoteItem] {
+        let folderPrefix = prefix.hasSuffix("/") ? prefix : prefix + "/"
+        var items: [RemoteItem] = []
+        var continuationToken: String? = nil
+
+        repeat {
+            let request = S3.ListObjectsV2Request(
+                bucket: bucket,
+                continuationToken: continuationToken,
+                prefix: folderPrefix
+            )
+            let response = try await s3.listObjectsV2(request)
+            for object in response.contents ?? [] {
+                // Skip folder placeholder objects ("photos/2024/")
+                guard let key = object.key, !key.hasSuffix("/") else { continue }
+                let name = String(key.split(separator: "/").last ?? Substring(key))
+                items.append(RemoteItem(
+                    id: key,
+                    name: name,
+                    kind: .file,
+                    size: object.size,
+                    lastModified: object.lastModified,
+                    storageClass: object.storageClass?.rawValue,
+                    contentType: nil
+                ))
+            }
+            continuationToken = response.isTruncated == true ? response.nextContinuationToken : nil
+        } while continuationToken != nil
+
+        return items
+    }
+
     // MARK: - Upload
 
     func upload(
@@ -545,6 +578,10 @@ extension S3Service: RemoteFileService {
 
     func listItems(container: String, path: String?) async throws -> [RemoteItem] {
         try await listObjects(bucket: container, prefix: path)
+    }
+
+    func listAllFiles(container: String, path: String) async throws -> [RemoteItem] {
+        try await listAllObjects(bucket: container, prefix: path)
     }
 
     func upload(

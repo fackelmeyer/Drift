@@ -184,6 +184,11 @@ actor SFTPService: RemoteFileService {
         }
     }
 
+    func listAllFiles(container: String, path: String) async throws -> [RemoteItem] {
+        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
+        return try await collectFiles(sftp: sftp, path: path)
+    }
+
     func upload(
         localURL: URL,
         container: String,
@@ -288,6 +293,36 @@ actor SFTPService: RemoteFileService {
     }
 
     // MARK: - Private Helpers
+
+    private func collectFiles(sftp: SFTPClient, path: String) async throws -> [RemoteItem] {
+        let cleanPath = path.hasSuffix("/") ? String(path.dropLast()) : path
+        let entries = try await sftp.listDirectory(atPath: cleanPath)
+        var result: [RemoteItem] = []
+
+        for name in entries {
+            for component in name.components {
+                guard component.filename != "." && component.filename != ".." else { continue }
+                let childPath = cleanPath + "/" + component.filename
+                let isDir = component.attributes.permissions
+                    .map { ($0 & 0o170000) == 0o040000 } ?? false
+                if isDir {
+                    result.append(contentsOf: try await collectFiles(sftp: sftp, path: childPath))
+                } else {
+                    result.append(RemoteItem(
+                        id: childPath,
+                        name: component.filename,
+                        kind: .file,
+                        size: component.attributes.size.map { Int64($0) },
+                        lastModified: component.attributes.accessModificationTime?.modificationTime,
+                        storageClass: nil,
+                        contentType: nil,
+                        permissions: component.attributes.permissions
+                    ))
+                }
+            }
+        }
+        return result
+    }
 
     private func recursiveDelete(sftp: SFTPClient, path: String) async throws {
         let cleanPath = path.hasSuffix("/") ? String(path.dropLast()) : path

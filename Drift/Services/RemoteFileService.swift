@@ -69,6 +69,10 @@ protocol RemoteFileService: Actor, Sendable {
     ///   - path: Prefix (S3) or directory path (SFTP)
     func listItems(container: String, path: String?) async throws -> [RemoteItem]
 
+    /// Recursively list every file below a folder (S3 prefix or SFTP directory).
+    /// Returns files only — no folder placeholders — with their full remote path as `id`.
+    func listAllFiles(container: String, path: String) async throws -> [RemoteItem]
+
     // MARK: - Transfer
 
     func upload(

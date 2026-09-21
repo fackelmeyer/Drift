@@ -72,6 +72,16 @@ struct MainWindow: View {
         }
         .keyboardShortcut("u")
 
+        Button {
+            DownloadCoordinator(state: browserState, transferStore: transferStore)
+                .download(browserState.selectedItems)
+        } label: {
+            Label("Download", systemImage: "arrow.down.doc")
+        }
+        .keyboardShortcut("d")
+        .disabled(!browserState.canDownloadSelection)
+        .help("Download the selected files and folders")
+
         if browserState.canSync {
             Button {
                 browserState.showSyncSheet = true

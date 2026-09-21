@@ -31,6 +31,7 @@ Drift/
       TransferItem.swift        # Transfer queue item
       TransferLogEntry.swift    # Transfer history entry
       Bookmark.swift            # Location bookmark model
+      TransferGroup.swift       # Multi-file download batch (+ DownloadRequest, ArchiveTarget)
       AppSettings.swift         # UserDefaults-backed settings
     Services/
       S3Service.swift           # All S3 operations (Soto wrapper)
@@ -41,6 +42,7 @@ Drift/
       Browser/
         BrowserState.swift      # @Observable browser state + methods
         BrowserView.swift       # File table, context menus, dialogs (split into multiple structs)
+        DownloadCoordinator.swift # Selection → destination picker → recursive plan → transfer queue (folder or ZIP)
       Detail/
         DetailView.swift        # File metadata, tags, versions, preview
         VersionListView.swift   # S3 object version history
@@ -56,6 +58,7 @@ Drift/
         TransferListView.swift  # Transfer panel UI
     Utilities/
       FileSize.swift            # Byte formatting helper
+      ZipArchiver.swift         # Sandbox-safe ZIP via NSFileCoordinator(.forUploading)
 ```
 
 ## Architecture Patterns
@@ -64,6 +67,7 @@ Drift/
 - **TCA for transfers only**: `TransferFeature` is a `nonisolated struct: Reducer, Sendable`. Uses `.cancellable(id:)` / `.cancel(id:)` for pause/resume.
 - **No Combine**: Use Swift async/await instead. Avoid `import Combine`.
 - **S3ServiceRegistry**: Singleton `@MainActor` registry mapping `UUID → S3Service`. Transfer reducer looks up services by connection ID.
+- **Multi-file downloads**: `DownloadCoordinator` expands folders via `RemoteFileService.listAllFiles`, mirrors the remote tree locally, and queues everything as one `TransferGroup` (`.queueDownloadBatch`). ZIP downloads stage into a temp folder and the reducer zips it once every member is terminal. Desktop clients (Transmit, Cyberduck) never zip; ZIP is offered as a secondary option only.
 
 ## Code Style
 

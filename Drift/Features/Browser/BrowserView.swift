@@ -38,6 +38,13 @@ struct BrowserView: View {
                 FileTableView(state: state, transferStore: transferStore)
             }
         }
+        .overlay {
+            if state.isPreparingDownload {
+                ProgressView("Preparing download…")
+                    .padding(20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
     }
 }
 
@@ -220,7 +227,7 @@ struct FileTableView: View {
                 return true
             }
             .contextMenu(forSelectionType: String.self) { ids in
-                FileContextMenu(state: state, selectedIDs: ids)
+                FileContextMenu(state: state, transferStore: transferStore, selectedIDs: ids)
             } primaryAction: { ids in
                 handlePrimaryAction(ids)
             }
@@ -323,34 +330,6 @@ struct FileTableView: View {
         }
     }
 
-    // MARK: - Download
-
-    func downloadItem(_ item: RemoteItem) {
-        guard let bucket = state.currentBucket else { return }
-        guard let connectionID = state.activeConnectionID else { return }
-
-        let destinationURL: URL
-
-        if let defaultFolder = AppSettings.shared.defaultDownloadFolder {
-            _ = defaultFolder.startAccessingSecurityScopedResource()
-            destinationURL = defaultFolder.appendingPathComponent(item.name)
-        } else {
-            let panel = NSSavePanel()
-            panel.nameFieldStringValue = item.name
-            panel.canCreateDirectories = true
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            destinationURL = url
-        }
-
-        transferStore.send(.queueDownload(
-            connectionID: connectionID,
-            container: bucket,
-            remotePath: item.id,
-            destination: destinationURL,
-            totalBytes: item.size ?? 0
-        ))
-    }
-
     // MARK: - Drag & Drop
 
     private func handleDropUpload(_ urls: [URL]) {
@@ -383,7 +362,12 @@ struct FileTableView: View {
 
 struct FileContextMenu: View {
     var state: BrowserState
+    let transferStore: StoreOf<TransferFeature>
     let selectedIDs: Set<String>
+
+    private var downloader: DownloadCoordinator {
+        DownloadCoordinator(state: state, transferStore: transferStore)
+    }
 
     var body: some View {
         let selectedItems = state.items.filter { selectedIDs.contains($0.id) }
@@ -414,13 +398,18 @@ struct FileContextMenu: View {
                     await state.navigateToFolder(item.id)
                 }
             }
+            if item.kind == .folder {
+                Divider()
+                Button("Download Folder…") { downloader.download([item]) }
+                Button("Download as ZIP…") { downloader.downloadAsZip([item]) }
+            }
         }
         if !item.isDirectory {
             Button("Preview") { Task { await state.previewItem(item) } }
             if item.isTextEditable {
                 Button("Edit") { Task { await state.editItem(item) } }
             }
-            Button("Download…") { /* handled by parent */ }
+            Button("Download…") { downloader.download([item]) }
             if state.canGeneratePresignedURL {
                 Divider()
                 Button("Share Link…") { Task { await state.generatePresignedURL(for: item) } }
@@ -442,6 +431,11 @@ struct FileContextMenu: View {
 
     @ViewBuilder
     private func multiItemMenu(_ items: [RemoteItem]) -> some View {
+        if state.currentBucket != nil, items.contains(where: { $0.kind != .bucket }) {
+            Button("Download \(items.count) Items…") { downloader.download(items) }
+            Button("Download as ZIP…") { downloader.downloadAsZip(items) }
+            Divider()
+        }
         if state.canCopyPaste {
             clipboardMenu(for: items)
             Divider()

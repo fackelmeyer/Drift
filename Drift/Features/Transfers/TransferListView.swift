@@ -78,22 +78,34 @@ struct TransferListView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             List {
-                ForEach(store.transfers) { transfer in
-                    TransferRowView(transfer: transfer) { action in
-                        switch action {
-                        case .pause:
-                            store.send(.pause(id: transfer.id))
-                        case .resume:
-                            store.send(.resume(id: transfer.id))
-                        case .cancel:
-                            store.send(.cancel(id: transfer.id))
-                        case .retry:
-                            store.send(.retry(id: transfer.id))
-                        }
-                    }
+                ForEach(store.groups) { group in
+                    TransferGroupRowView(
+                        group: group,
+                        members: store.transfers.filter { $0.groupID == group.id },
+                        onCancel: { store.send(.cancelGroup(id: group.id)) },
+                        onRetry: { store.send(.retryGroup(id: group.id)) }
+                    )
+                }
+                ForEach(store.ungroupedTransfers) { transfer in
+                    transferRow(transfer)
                 }
             }
             .listStyle(.plain)
+        }
+    }
+
+    private func transferRow(_ transfer: TransferItem) -> some View {
+        TransferRowView(transfer: transfer) { action in
+            switch action {
+            case .pause:
+                store.send(.pause(id: transfer.id))
+            case .resume:
+                store.send(.resume(id: transfer.id))
+            case .cancel:
+                store.send(.cancel(id: transfer.id))
+            case .retry:
+                store.send(.retry(id: transfer.id))
+            }
         }
     }
 
@@ -153,6 +165,171 @@ struct TransferListView: View {
             }
             .listStyle(.plain)
         }
+    }
+}
+
+// MARK: - Group Row
+
+/// One row per multi-file download: aggregate progress, then a "Show in Finder" shortcut.
+struct TransferGroupRowView: View {
+    let group: TransferGroup
+    let members: [TransferItem]
+    let onCancel: () -> Void
+    let onRetry: () -> Void
+
+    @State private var isExpanded = false
+
+    private var completedCount: Int { members.filter { $0.status == .completed }.count }
+    private var failedCount: Int { members.filter { $0.status == .failed }.count }
+
+    private var transferredBytes: Int64 {
+        members.reduce(0) { sum, item in
+            item.status == .completed ? sum + item.totalBytes : sum + item.bytesTransferred
+        }
+    }
+
+    private var progress: Double {
+        guard group.totalBytes > 0 else {
+            return group.fileCount > 0 ? Double(completedCount) / Double(group.fileCount) : 1
+        }
+        return min(1, Double(transferredBytes) / Double(group.totalBytes))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            headerRow
+            if isExpanded {
+                ForEach(members.filter { $0.status != .completed }) { item in
+                    HStack(spacing: 6) {
+                        Image(systemName: item.statusIcon)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(item.localURL.lastPathComponent)
+                            .font(.caption)
+                            .lineLimit(1)
+                        if item.status == .active {
+                            ProgressView(value: item.progress)
+                                .frame(maxWidth: 120)
+                        }
+                        if let error = item.error, item.status == .failed {
+                            Text(error)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                    }
+                    .padding(.leading, 34)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: iconName)
+                .foregroundStyle(statusColor)
+                .font(.title3)
+                .frame(width: 24)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(group.name)
+                    .font(.callout)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+
+                HStack(spacing: 8) {
+                    if group.status == .transferring || group.status == .archiving {
+                        ProgressView(value: progress)
+                            .frame(maxWidth: 200)
+                    }
+                    Text(statusText)
+                        .font(.caption)
+                        .foregroundStyle(group.status.isFailed ? .red : .secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer()
+
+            Text(FileSize.formatted(bytes: group.totalBytes))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            HStack(spacing: 4) {
+                if !group.status.isTerminal && group.fileCount > 0 {
+                    Button { isExpanded.toggle() } label: {
+                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Show individual files")
+                }
+
+                if group.status == .completed {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([group.destination])
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show in Finder")
+                } else if group.status.isFailed && failedCount > 0 {
+                    Button(action: onRetry) {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.orange)
+                    .help("Retry failed files")
+                } else if group.status == .transferring {
+                    Button(action: onCancel) {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var iconName: String {
+        switch group.status {
+        case .transferring: return group.isArchive ? "doc.zipper" : "folder.fill"
+        case .archiving: return "doc.zipper"
+        case .completed: return "checkmark.circle.fill"
+        case .failed: return "xmark.circle.fill"
+        }
+    }
+
+    private var statusColor: Color {
+        switch group.status {
+        case .transferring, .archiving: return .accentColor
+        case .completed: return .green
+        case .failed: return .red
+        }
+    }
+
+    private var statusText: String {
+        switch group.status {
+        case .transferring:
+            let percent = Int(progress * 100)
+            return "\(completedCount) of \(group.fileCount) files — \(percent)%"
+        case .archiving:
+            return "Creating ZIP…"
+        case .completed:
+            return group.isArchive ? "ZIP saved" : "\(group.fileCount) files downloaded"
+        case .failed(let message):
+            return message
+        }
+    }
+}
+
+private extension TransferGroup.Status {
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
     }
 }
 

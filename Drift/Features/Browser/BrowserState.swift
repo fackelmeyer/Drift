@@ -51,6 +51,9 @@ final class BrowserState {
     // Sync
     var showSyncSheet: Bool = false
 
+    // Multi-file download (listing folders recursively before queueing)
+    var isPreparingDownload: Bool = false
+
     // Text editor
     var showTextEditor: Bool = false
     var editorText: String = ""
@@ -417,6 +420,64 @@ final class BrowserState {
             await deleteItem(item)
         }
         itemsToDelete = []
+    }
+
+    // MARK: - Download Planning
+
+    /// Local folders and file requests for a multi-item download.
+    struct DownloadPlan {
+        var directories: [URL] = []
+        var requests: [DownloadRequest] = []
+        var totalBytes: Int64 { requests.reduce(0) { $0 + $1.totalBytes } }
+    }
+
+    /// Expands the selection into one `DownloadRequest` per file, mirroring the remote
+    /// folder structure below `destinationFolder`. Folders are listed recursively.
+    func planDownload(of items: [RemoteItem], into destinationFolder: URL) async throws -> DownloadPlan {
+        guard let service, let bucket = currentBucket else { return DownloadPlan() }
+        var plan = DownloadPlan()
+
+        for item in items {
+            switch item.kind {
+            case .bucket:
+                continue
+            case .file:
+                plan.requests.append(DownloadRequest(
+                    remotePath: item.id,
+                    localURL: destinationFolder.appendingPathComponent(item.name),
+                    totalBytes: item.size ?? 0
+                ))
+            case .folder:
+                let folderURL = destinationFolder.appendingPathComponent(item.name, isDirectory: true)
+                plan.directories.append(folderURL)
+                let files = try await service.listAllFiles(container: bucket, path: item.id)
+                for file in files {
+                    let relative = file.id.hasPrefix(item.id)
+                        ? String(file.id.dropFirst(item.id.count))
+                        : file.name
+                    var localURL = folderURL
+                    for component in relative.split(separator: "/") {
+                        localURL.appendPathComponent(String(component))
+                    }
+                    plan.requests.append(DownloadRequest(
+                        remotePath: file.id,
+                        localURL: localURL,
+                        totalBytes: file.size ?? 0
+                    ))
+                }
+            }
+        }
+        return plan
+    }
+
+    /// Items currently selected in the file table.
+    var selectedItems: [RemoteItem] {
+        items.filter { selectedItemIDs.contains($0.id) }
+    }
+
+    /// Whether the current selection can be downloaded (files/folders inside a container).
+    var canDownloadSelection: Bool {
+        currentBucket != nil && selectedItems.contains { $0.kind != .bucket }
     }
 
     // MARK: - Presigned URL (S3 only)
