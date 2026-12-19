@@ -6,7 +6,6 @@
 //
 
 import AppKit
-import ComposableArchitecture
 import UniformTypeIdentifiers
 
 /// Turns a browser selection into queued downloads.
@@ -18,7 +17,7 @@ import UniformTypeIdentifiers
 @MainActor
 struct DownloadCoordinator {
     let state: BrowserState
-    let transferStore: StoreOf<TransferFeature>
+    let transferQueue: TransferQueue
 
     // MARK: - Entry Points
 
@@ -42,7 +41,7 @@ struct DownloadCoordinator {
         let items = downloadable(items)
         guard !items.isEmpty else { return }
 
-        let name = groupName(for: items)
+        let name = RemotePath.safeLocalComponent(groupName(for: items))
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.zip]
         panel.nameFieldStringValue = name + ".zip"
@@ -69,25 +68,26 @@ struct DownloadCoordinator {
         guard let bucket = state.currentBucket,
               let connectionID = state.activeConnectionID else { return }
 
+        let safeName = RemotePath.safeLocalComponent(item.name)
         let destinationURL: URL
         if let defaultFolder = AppSettings.shared.defaultDownloadFolder {
-            _ = defaultFolder.startAccessingSecurityScopedResource()
-            destinationURL = defaultFolder.appendingPathComponent(item.name)
+            // No save panel here, so never overwrite silently: "file 2.txt" like Safari/Finder.
+            destinationURL = RemotePath.uniqueFileURL(for: defaultFolder.appendingPathComponent(safeName))
         } else {
             let panel = NSSavePanel()
-            panel.nameFieldStringValue = item.name
+            panel.nameFieldStringValue = safeName
             panel.canCreateDirectories = true
             guard panel.runModal() == .OK, let url = panel.url else { return }
             destinationURL = url
         }
 
-        transferStore.send(.queueDownload(
+        transferQueue.queueDownload(
             connectionID: connectionID,
             container: bucket,
             remotePath: item.id,
             destination: destinationURL,
             totalBytes: item.size ?? 0
-        ))
+        )
     }
 
     // MARK: - Batch
@@ -132,12 +132,12 @@ struct DownloadCoordinator {
             destination: destination,
             archive: archive
         )
-        transferStore.send(.queueDownloadBatch(
+        transferQueue.queueDownloadBatch(
             connectionID: connectionID,
             container: bucket,
             group: group,
             requests: plan.requests
-        ))
+        )
     }
 
     // MARK: - Helpers
@@ -149,7 +149,6 @@ struct DownloadCoordinator {
 
     private func destinationFolder(itemCount: Int) -> URL? {
         if let defaultFolder = AppSettings.shared.defaultDownloadFolder {
-            _ = defaultFolder.startAccessingSecurityScopedResource()
             return defaultFolder
         }
         let panel = NSOpenPanel()

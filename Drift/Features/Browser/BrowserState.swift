@@ -5,6 +5,7 @@
 //  Created by Jonas Fackelmeyer on 20.04.26.
 //
 
+import CryptoKit
 import Foundation
 import NIOCore
 import SwiftUI
@@ -19,6 +20,7 @@ final class BrowserState {
     var currentPrefix: String?
     var pathComponents: [String] = []
     var isLoading: Bool = false
+    var isConnecting: Bool = false
     var error: String?
     var showUploadPicker: Bool = false
     var showNewFolderAlert: Bool = false
@@ -33,6 +35,7 @@ final class BrowserState {
 
     // Presigned URL
     var presignedURL: String?
+    var presignedURLItem: RemoteItem?
     var showPresignedURLSheet: Bool = false
     var presignedURLExpiration: Int = 3600 // seconds
 
@@ -62,9 +65,11 @@ final class BrowserState {
     var isEditorLoading: Bool = false
     var isEditorSaving: Bool = false
     var editorError: String?
+    @ObservationIgnored private var editorFileURL: URL?
 
     struct ClipboardState {
         let items: [RemoteItem]
+        let connectionID: UUID
         let sourceBucket: String
         let sourcePrefix: String?
         let operation: ClipboardOperation
@@ -80,6 +85,10 @@ final class BrowserState {
     private var connectionID: UUID?
     private(set) var connectionType: ConnectionType?
     private(set) var serviceCapabilities: ServiceCapabilities?
+
+    /// Incremented for every listing and connection attempt. A response is applied only if its
+    /// token is still current, so a slow listing can't overwrite the folder the user moved to since.
+    @ObservationIgnored private var requestGeneration = 0
 
     // MARK: - Capability Properties
 
@@ -110,106 +119,127 @@ final class BrowserState {
         case .date:
             sorted = filtered.sorted { ($0.lastModified ?? .distantPast) < ($1.lastModified ?? .distantPast) }
         }
-        let folders = sorted.filter { $0.isDirectory }
+        let folders = sorted.filter(\.isDirectory)
         let files = sorted.filter { !$0.isDirectory }
         return sortAscending ? folders + files : folders + files.reversed()
     }
 
-    // MARK: - S3 Connection
+    // MARK: - Connect
 
     func connect(to connection: S3Connection, secretKey: String) async {
-        await shutdownOldService()
-
+        let token = beginConnecting(to: connection.id)
         let s3Service = S3Service(connection: connection, secretAccessKey: secretKey)
-        self.service = s3Service
-        self.connectionID = connection.id
-        self.connectionType = .s3
-        self.serviceCapabilities = .s3
-        self.error = nil
-        self.selectedItemIDs = []
-        self.selectedItem = nil
-
-        ServiceRegistry.shared.register(s3Service, for: connection.id, type: .s3, capabilities: .s3)
+        guard token == requestGeneration else {
+            try? await s3Service.shutdown()
+            return
+        }
+        activate(s3Service, id: connection.id, type: .s3, capabilities: .s3)
 
         if let bucket = connection.defaultBucket, !bucket.isEmpty {
-            self.currentBucket = bucket
-            self.currentPrefix = nil
-            self.pathComponents = [bucket]
-        } else {
-            self.currentBucket = nil
-            self.currentPrefix = nil
-            self.pathComponents = []
+            currentBucket = bucket
+            pathComponents = [bucket]
         }
-
+        isConnecting = false
         await refresh()
     }
 
-    // MARK: - SFTP Connection
-
     func connect(to sftpConnection: SFTPConnection, credential: String) async {
-        await shutdownOldService()
-
+        let token = beginConnecting(to: sftpConnection.id)
         let sftpService = SFTPService(connection: sftpConnection)
         let initialPath = sftpConnection.initialDirectory ?? "/"
 
-        // Connect AND immediately list — no gap between SFTP open and first operation
         let initialItems: [RemoteItem]
         do {
-            if sftpConnection.authMethod == .privateKey, let keyPath = sftpConnection.privateKeyPath {
-                let keyData = try Data(contentsOf: URL(fileURLWithPath: keyPath))
-                try await sftpService.connect(privateKeyData: keyData, passphrase: credential.isEmpty ? nil : credential)
+            let authentication: SFTPAuthentication
+            if sftpConnection.authMethod == .privateKey {
+                authentication = .privateKey(
+                    try sftpConnection.readPrivateKey(),
+                    passphrase: credential.isEmpty ? nil : credential
+                )
             } else {
-                try await sftpService.connect(password: credential)
+                authentication = .password(credential)
             }
-            // List immediately after connect — mirrors the working test connection flow
+            try await sftpService.connect(authentication)
             initialItems = try await sftpService.listItems(container: "/", path: initialPath)
         } catch {
-            self.error = SFTPService.describeError(error)
             try? await sftpService.shutdown()
+            guard token == requestGeneration else { return }
+            self.error = SFTPService.describeError(error)
+            isConnecting = false
+            isLoading = false
             return
         }
 
-        self.service = sftpService
-        self.connectionID = sftpConnection.id
-        self.connectionType = .sftp
-        self.serviceCapabilities = .sftp
-        self.error = nil
-        self.selectedItemIDs = []
-        self.selectedItem = nil
-
-        ServiceRegistry.shared.register(sftpService, for: sftpConnection.id, type: .sftp, capabilities: .sftp)
-
-        // Set up path state
-        self.currentBucket = "/"
-        self.currentPrefix = initialPath == "/" ? nil : initialPath
-        if initialPath == "/" {
-            self.pathComponents = ["/"]
-        } else {
-            self.pathComponents = ["/"] + initialPath.split(separator: "/").map(String.init)
+        // The user may have picked another connection while this one was connecting.
+        guard token == requestGeneration else {
+            try? await sftpService.shutdown()
+            return
         }
+        activate(sftpService, id: sftpConnection.id, type: .sftp, capabilities: .sftp)
+        currentBucket = "/"
+        currentPrefix = initialPath == "/" ? nil : initialPath
+        pathComponents = Self.sftpPathComponents(for: initialPath)
+        items = initialItems
+        isConnecting = false
+        isLoading = false
+    }
 
-        // Use the already-loaded items — no second SFTP call needed
-        self.items = initialItems
-        self.isLoading = false
+    /// Resets browsing state and invalidates in-flight requests before a new connection.
+    private func beginConnecting(to id: UUID) -> Int {
+        requestGeneration += 1
+        // Services of other connections stay registered so their running transfers continue.
+        service = nil
+        connectionID = id
+        connectionType = nil
+        serviceCapabilities = nil
+        resetBrowsingState()
+        isConnecting = true
+        isLoading = true
+        return requestGeneration
+    }
+
+    /// Makes `newService` the browsed service. Internal (not private) so tests can inject a fake.
+    func activate(_ newService: any RemoteFileService, id: UUID, type: ConnectionType, capabilities: ServiceCapabilities) {
+        let replaced = ServiceRegistry.shared.register(newService, for: id, type: type, capabilities: capabilities)
+        if let replaced {
+            Task { try? await replaced.shutdown() }
+        }
+        service = newService
+        connectionID = id
+        connectionType = type
+        serviceCapabilities = capabilities
+        error = nil
+    }
+
+    private func resetBrowsingState() {
+        items = []
+        selectedItem = nil
+        selectedItemIDs = []
+        currentBucket = nil
+        currentPrefix = nil
+        pathComponents = []
+        searchText = ""
+        previewImageData = nil
+        error = nil
     }
 
     // MARK: - Disconnect
 
+    /// Disconnects the browsed connection and shuts its service down (running transfers on it stop).
     func disconnect() async {
-        if let id = connectionID {
-            ServiceRegistry.shared.unregister(connectionID: id)
-        }
-        try? await service?.shutdown()
+        requestGeneration += 1
+        let id = connectionID
         service = nil
         connectionID = nil
         connectionType = nil
         serviceCapabilities = nil
-        currentBucket = nil
-        currentPrefix = nil
-        pathComponents = []
-        items = []
-        selectedItem = nil
-        selectedItemIDs = []
+        clipboard = nil
+        isConnecting = false
+        isLoading = false
+        resetBrowsingState()
+        if let id {
+            await ServiceRegistry.shared.shutdown(connectionID: id)
+        }
     }
 
     var isConnected: Bool {
@@ -224,47 +254,35 @@ final class BrowserState {
 
     func loadBuckets() async {
         guard let service else { return }
-        isLoading = true
-        error = nil
-        searchText = ""
-        selectedItemIDs = []
-        selectedItem = nil
-
         if isSFTP {
-            // SFTP: load initial directory contents
-            let initialPath = currentPrefix ?? "/"
-            do {
-                items = try await service.listItems(container: "/", path: initialPath == "/" ? "/" : initialPath)
-                currentBucket = "/"
-                if initialPath == "/" {
-                    currentPrefix = nil
-                    pathComponents = ["/"]
-                }
-            } catch {
-                self.error = SFTPService.describeError(error)
-            }
-        } else {
-            do {
-                items = try await service.listContainers()
-                currentBucket = nil
-                currentPrefix = nil
-                pathComponents = []
-            } catch {
-                self.error = S3ServiceError.describe(error)
-            }
+            currentBucket = "/"
+            currentPrefix = nil
+            pathComponents = ["/"]
+            await loadCurrentPath()
+            return
+        }
+
+        let token = beginRequest()
+        do {
+            let buckets = try await service.listContainers()
+            guard token == requestGeneration else { return }
+            items = buckets
+            currentBucket = nil
+            currentPrefix = nil
+            pathComponents = []
+        } catch {
+            guard token == requestGeneration else { return }
+            self.error = describeServiceError(error)
         }
         isLoading = false
     }
 
     func navigateToBucket(_ bucket: String) async {
         if isSFTP {
-            // For SFTP, "bucket" is a directory path
+            // For SFTP the "bucket" row is the start directory.
             currentBucket = "/"
             currentPrefix = bucket == "/" ? nil : bucket
-            pathComponents = ["/"]
-            if bucket != "/" {
-                pathComponents.append(contentsOf: bucket.split(separator: "/").map(String.init))
-            }
+            pathComponents = Self.sftpPathComponents(for: bucket)
         } else {
             currentBucket = bucket
             currentPrefix = nil
@@ -276,13 +294,9 @@ final class BrowserState {
     func navigateToFolder(_ prefix: String) async {
         currentPrefix = prefix
         if isSFTP {
-            // SFTP: path components from absolute path
-            let cleanPath = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
-            let folderName = String(cleanPath.split(separator: "/").last ?? Substring(cleanPath))
-            pathComponents.append(folderName)
-        } else {
-            let folderName = String(prefix.dropLast().split(separator: "/").last ?? Substring(prefix))
-            pathComponents.append(folderName)
+            pathComponents = Self.sftpPathComponents(for: prefix)
+        } else if let bucket = currentBucket {
+            pathComponents = [bucket] + prefix.split(separator: "/").map(String.init)
         }
         await loadCurrentPath()
     }
@@ -290,48 +304,23 @@ final class BrowserState {
     func navigateUp() async {
         if isSFTP {
             guard pathComponents.count > 1 else { return }
-            pathComponents.removeLast()
-            if pathComponents.count <= 1 {
-                currentPrefix = nil
-            } else {
-                currentPrefix = "/" + pathComponents.dropFirst().joined(separator: "/") + "/"
-            }
-            await loadCurrentPath()
+            await navigateToPathComponent(at: pathComponents.count - 2)
         } else {
             guard pathComponents.count > 1 else {
                 await loadBuckets()
                 return
             }
-            pathComponents.removeLast()
-            if pathComponents.count == 1 {
-                currentPrefix = nil
-            } else {
-                let prefix = pathComponents.dropFirst().joined(separator: "/") + "/"
-                currentPrefix = prefix
-            }
-            await loadCurrentPath()
+            await navigateToPathComponent(at: pathComponents.count - 2)
         }
     }
 
     func navigateToPathComponent(at index: Int) async {
-        guard index < pathComponents.count else { return }
+        guard pathComponents.indices.contains(index) else { return }
+        pathComponents = Array(pathComponents.prefix(index + 1))
         if isSFTP {
-            if index == 0 {
-                currentPrefix = nil
-                pathComponents = ["/"]
-            } else {
-                pathComponents = Array(pathComponents.prefix(index + 1))
-                currentPrefix = "/" + pathComponents.dropFirst().joined(separator: "/") + "/"
-            }
+            currentPrefix = index == 0 ? nil : "/" + pathComponents.dropFirst().joined(separator: "/") + "/"
         } else {
-            if index == 0 {
-                currentPrefix = nil
-                pathComponents = [pathComponents[0]]
-            } else {
-                pathComponents = Array(pathComponents.prefix(index + 1))
-                let prefix = pathComponents.dropFirst().joined(separator: "/") + "/"
-                currentPrefix = prefix
-            }
+            currentPrefix = index == 0 ? nil : pathComponents.dropFirst().joined(separator: "/") + "/"
         }
         await loadCurrentPath()
     }
@@ -344,31 +333,35 @@ final class BrowserState {
         }
     }
 
-    private func loadCurrentPath() async {
-        guard let service, let bucket = currentBucket else { return }
+    /// Starts a request: invalidates older ones and shows the loading state.
+    private func beginRequest() -> Int {
+        requestGeneration += 1
         isLoading = true
         error = nil
         searchText = ""
         selectedItemIDs = []
         selectedItem = nil
+        return requestGeneration
+    }
 
-        let listPath: String?
-        if isSFTP {
-            listPath = currentPrefix ?? "/"
-        } else {
-            listPath = currentPrefix
-        }
+    private func loadCurrentPath() async {
+        guard let service, let bucket = currentBucket else { return }
+        let token = beginRequest()
+        let listPath = isSFTP ? (currentPrefix ?? "/") : currentPrefix
 
         do {
-            items = try await service.listItems(container: bucket, path: listPath)
+            let listed = try await service.listItems(container: bucket, path: listPath)
+            guard token == requestGeneration else { return }
+            items = listed
         } catch {
+            guard token == requestGeneration else { return }
             let description = describeServiceError(error)
             if isS3 && description.contains("NoSuchBucket") {
-                self.error = "Bucket \"\(bucket)\" not found — showing bucket list"
                 currentBucket = nil
                 currentPrefix = nil
                 pathComponents = []
                 await loadBuckets()
+                self.error = "Bucket \"\(bucket)\" not found"
                 return
             }
             self.error = description
@@ -376,34 +369,39 @@ final class BrowserState {
         isLoading = false
     }
 
+    private static func sftpPathComponents(for path: String) -> [String] {
+        ["/"] + path.split(separator: "/").map(String.init)
+    }
+
+    // MARK: - Path Helpers
+
+    /// Full remote path for a new child named `name` in the current folder.
+    private func childPath(named name: String, isDirectory: Bool = false) -> String {
+        let base: String
+        if isSFTP {
+            base = RemotePath.joinSFTP(currentPrefix ?? "/", name)
+        } else {
+            base = (currentPrefix ?? "") + name
+        }
+        return isDirectory ? base + "/" : base
+    }
+
     // MARK: - Operations
 
     func createFolder(name: String) async {
         guard let service, let bucket = currentBucket else { return }
-        let prefix: String
-        if isSFTP {
-            let basePath = currentPrefix ?? "/"
-            prefix = basePath.hasSuffix("/") ? basePath + name : basePath + "/" + name
-        } else {
-            prefix = (currentPrefix ?? "") + name
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard RemotePath.isValidItemName(trimmed) else {
+            error = "\"\(name)\" is not a valid folder name. Names cannot be empty or contain \"/\"."
+            return
+        }
+        guard !items.contains(where: { $0.name == trimmed }) else {
+            error = "An item named \"\(trimmed)\" already exists here."
+            return
         }
         do {
-            try await service.createFolder(container: bucket, path: prefix)
+            try await service.createFolder(container: bucket, path: childPath(named: trimmed))
             await refresh()
-        } catch {
-            self.error = describeServiceError(error)
-        }
-    }
-
-    func deleteItem(_ item: RemoteItem) async {
-        guard let service, let bucket = currentBucket else { return }
-        do {
-            try await service.deleteItem(container: bucket, path: item.id, isDirectory: item.isDirectory)
-            items.removeAll { $0.id == item.id }
-            if selectedItem?.id == item.id {
-                selectedItem = nil
-            }
-            selectedItemIDs.remove(item.id)
         } catch {
             self.error = describeServiceError(error)
         }
@@ -411,15 +409,130 @@ final class BrowserState {
 
     /// Confirm and delete multiple items (files and folders)
     func confirmDelete(_ items: [RemoteItem]) {
-        itemsToDelete = items
+        itemsToDelete = items.filter { $0.kind != .bucket }
+        guard !itemsToDelete.isEmpty else { return }
         showDeleteConfirmation = true
     }
 
     func executeDelete() async {
-        for item in itemsToDelete {
-            await deleteItem(item)
-        }
+        guard let service, let bucket = currentBucket else { return }
+        let targets = itemsToDelete
         itemsToDelete = []
+        var failures: [String] = []
+
+        for item in targets {
+            do {
+                try await service.deleteItem(container: bucket, path: item.id, isDirectory: item.isDirectory)
+                items.removeAll { $0.id == item.id }
+                selectedItemIDs.remove(item.id)
+                if selectedItem?.id == item.id { selectedItem = nil }
+            } catch {
+                failures.append("\(item.name): \(describeServiceError(error))")
+            }
+        }
+        if !failures.isEmpty {
+            error = failures.count == 1
+                ? "Could not delete \(failures[0])"
+                : "Could not delete \(failures.count) items. First error — \(failures[0])"
+        }
+    }
+
+    // MARK: - Uploads
+
+    /// Queues uploads for files and folders. Folders are uploaded recursively, keeping their structure.
+    /// The target folder is captured up front, so navigating away while a large folder is being
+    /// scanned cannot redirect the upload.
+    func queueUploads(of urls: [URL], into transferQueue: TransferQueue) async {
+        guard let bucket = currentBucket, let connectionID else { return }
+        let targetPrefix = currentPrefix
+        let isSFTP = isSFTP
+        let roots = urls.filter(\.isFileURL)
+
+        var unreadable: [URL] = []
+        for root in roots {
+            let scan = await Self.collectUploadableFiles(at: root)
+            unreadable += scan.unreadable
+            for file in scan.files {
+                let remotePath = isSFTP
+                    ? RemotePath.joinSFTP(targetPrefix ?? "/", file.relativePath)
+                    : (targetPrefix ?? "") + file.relativePath
+                transferQueue.queueUpload(
+                    connectionID: connectionID,
+                    localURL: file.url,
+                    container: bucket,
+                    remotePath: remotePath,
+                    totalBytes: file.size,
+                    accessRoot: root
+                )
+            }
+        }
+        if !unreadable.isEmpty {
+            let names = unreadable.prefix(3).map(\.lastPathComponent).joined(separator: ", ")
+            let more = unreadable.count > 3 ? " and \(unreadable.count - 3) more" : ""
+            error = "Could not read \(names)\(more); those items were not uploaded."
+        }
+    }
+
+    /// Scans off the main actor: enumerating a folder with thousands of files takes noticeable time.
+    @concurrent
+    nonisolated static func collectUploadableFiles(at root: URL) async -> UploadScan {
+        let isScoped = root.startAccessingSecurityScopedResource()
+        defer { if isScoped { root.stopAccessingSecurityScopedResource() } }
+        return scanUploads(at: root)
+    }
+
+    nonisolated struct UploadFile: Equatable, Sendable {
+        let url: URL
+        /// Path relative to the upload target, using `/` separators.
+        let relativePath: String
+        let size: Int64
+    }
+
+    /// Result of expanding a dropped/picked URL: the files to upload plus everything that could
+    /// not be read (unreadable folders, files without metadata), so nothing is skipped silently.
+    nonisolated struct UploadScan: Sendable {
+        var files: [UploadFile] = []
+        var unreadable: [URL] = []
+    }
+
+    /// Expands a dropped/picked URL into regular files with their relative remote paths.
+    nonisolated static func uploadableFiles(at url: URL, fileManager: FileManager = .default) -> [UploadFile] {
+        scanUploads(at: url, fileManager: fileManager).files
+    }
+
+    nonisolated static func scanUploads(at url: URL, fileManager: FileManager = .default) -> UploadScan {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .fileSizeKey]
+        guard let values = try? url.resourceValues(forKeys: Set(keys)) else {
+            return UploadScan(unreadable: [url])
+        }
+        guard values.isDirectory == true else {
+            let size = Int64(values.fileSize ?? 0)
+            return UploadScan(files: [UploadFile(url: url, relativePath: url.lastPathComponent, size: size)])
+        }
+
+        let root = url.standardizedFileURL
+        // The error handler runs synchronously during enumeration on this thread.
+        nonisolated(unsafe) var unreadable: [URL] = []
+        guard let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: keys, errorHandler: { failedURL, _ in
+            unreadable.append(failedURL)
+            return true   // keep going with the rest of the tree
+        }) else {
+            return UploadScan(unreadable: [url])
+        }
+
+        var scan = UploadScan()
+        for case let fileURL as URL in enumerator {
+            guard let fileValues = try? fileURL.resourceValues(forKeys: Set(keys)) else {
+                unreadable.append(fileURL)
+                continue
+            }
+            guard fileValues.isRegularFile == true, fileURL.lastPathComponent != ".DS_Store" else { continue }
+            let relativeComponents = fileURL.standardizedFileURL.pathComponents.dropFirst(root.pathComponents.count)
+            let relativePath = ([root.lastPathComponent] + relativeComponents).joined(separator: "/")
+            scan.files.append(UploadFile(url: fileURL, relativePath: relativePath, size: Int64(fileValues.fileSize ?? 0)))
+        }
+        scan.unreadable = unreadable
+        return scan
     }
 
     // MARK: - Download Planning
@@ -433,6 +546,7 @@ final class BrowserState {
 
     /// Expands the selection into one `DownloadRequest` per file, mirroring the remote
     /// folder structure below `destinationFolder`. Folders are listed recursively.
+    /// Every remote name is sanitised, so keys like `../../x` cannot escape the destination.
     func planDownload(of items: [RemoteItem], into destinationFolder: URL) async throws -> DownloadPlan {
         guard let service, let bucket = currentBucket else { return DownloadPlan() }
         var plan = DownloadPlan()
@@ -444,24 +558,24 @@ final class BrowserState {
             case .file:
                 plan.requests.append(DownloadRequest(
                     remotePath: item.id,
-                    localURL: destinationFolder.appendingPathComponent(item.name),
+                    localURL: destinationFolder.appendingPathComponent(RemotePath.safeLocalComponent(item.name)),
                     totalBytes: item.size ?? 0
                 ))
             case .folder:
-                let folderURL = destinationFolder.appendingPathComponent(item.name, isDirectory: true)
+                let folderURL = destinationFolder.appendingPathComponent(
+                    RemotePath.safeLocalComponent(item.name),
+                    isDirectory: true
+                )
                 plan.directories.append(folderURL)
                 let files = try await service.listAllFiles(container: bucket, path: item.id)
+                let folderPrefix = item.id.hasSuffix("/") ? item.id : item.id + "/"
                 for file in files {
-                    let relative = file.id.hasPrefix(item.id)
-                        ? String(file.id.dropFirst(item.id.count))
+                    let relative = file.id.hasPrefix(folderPrefix)
+                        ? String(file.id.dropFirst(folderPrefix.count))
                         : file.name
-                    var localURL = folderURL
-                    for component in relative.split(separator: "/") {
-                        localURL.appendPathComponent(String(component))
-                    }
                     plan.requests.append(DownloadRequest(
                         remotePath: file.id,
-                        localURL: localURL,
+                        localURL: RemotePath.localURL(for: relative, under: folderURL),
                         totalBytes: file.size ?? 0
                     ))
                 }
@@ -490,19 +604,35 @@ final class BrowserState {
             let expires = TimeAmount.seconds(Int64(presignedURLExpiration))
             let url = try await s3.generatePresignedURL(bucket: bucket, key: item.id, expiresIn: expires)
             presignedURL = url.absoluteString
+            presignedURLItem = item
             showPresignedURLSheet = true
         } catch {
             self.error = S3ServiceError.describe(error)
         }
     }
 
+    /// Re-signs the link shown in the sheet after the expiration picker changed.
+    func regeneratePresignedURL() async {
+        guard let item = presignedURLItem else { return }
+        await generatePresignedURL(for: item)
+    }
+
+    func dismissPresignedURL() {
+        showPresignedURLSheet = false
+        presignedURL = nil
+        presignedURLItem = nil
+    }
+
     // MARK: - File Preview
 
     func previewItem(_ item: RemoteItem) async {
         guard let service, let bucket = currentBucket, !item.isDirectory else { return }
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("DriftPreview", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let tempURL = tempDir.appendingPathComponent(item.name)
+        // One fresh folder per preview: Quick Look needs the real file name for the type, and
+        // two files with the same name in different folders must not overwrite each other.
+        let root = AppPaths.temporaryDirectory("DriftPreview")
+        try? FileManager.default.removeItem(at: root)
+        let folder = AppPaths.temporaryDirectory("DriftPreview/\(UUID().uuidString)")
+        let tempURL = folder.appendingPathComponent(RemotePath.safeLocalComponent(item.name))
 
         do {
             try await service.download(container: bucket, remotePath: item.id, to: tempURL, progress: nil)
@@ -513,125 +643,151 @@ final class BrowserState {
     }
 
     func loadThumbnail(for item: RemoteItem) async {
-        guard let service, let bucket = currentBucket, item.isPreviewable else {
-            previewImageData = nil
-            return
-        }
-        guard let size = item.size, size <= 10 * 1024 * 1024 else {
-            previewImageData = nil
-            return
-        }
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("DriftThumbnails", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let tempURL = tempDir.appendingPathComponent(item.name)
+        previewImageData = nil
+        guard let service, let bucket = currentBucket, let connectionID, item.isImage,
+              let size = item.size, size <= 10 * 1024 * 1024 else { return }
+
+        let cacheURL = AppPaths.temporaryDirectory("DriftThumbnails")
+            .appendingPathComponent(Self.cacheKey(connectionID: connectionID, bucket: bucket, item: item))
+            .appendingPathExtension(RemotePath.safeLocalComponent((item.name as NSString).pathExtension))
 
         do {
-            if !FileManager.default.fileExists(atPath: tempURL.path) {
-                try await service.download(container: bucket, remotePath: item.id, to: tempURL, progress: nil)
+            if !FileManager.default.fileExists(atPath: cacheURL.path) {
+                try await service.download(container: bucket, remotePath: item.id, to: cacheURL, progress: nil)
             }
-            previewImageData = try Data(contentsOf: tempURL)
+            let data = try Data(contentsOf: cacheURL)
+            // Selection may have changed while downloading.
+            guard !Task.isCancelled, selectedItem?.id == item.id else { return }
+            previewImageData = data
         } catch {
-            previewImageData = nil
+            try? FileManager.default.removeItem(at: cacheURL)
         }
+    }
+
+    /// Stable cache key for an object version: changes when the object is modified.
+    private static func cacheKey(connectionID: UUID, bucket: String, item: RemoteItem) -> String {
+        let identity = [
+            connectionID.uuidString,
+            bucket,
+            item.id,
+            String(item.size ?? -1),
+            String(item.lastModified?.timeIntervalSince1970 ?? 0),
+        ].joined(separator: "\u{1F}")
+        return SHA256.hash(data: Data(identity.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
     // MARK: - Rename
 
     func startRename(_ item: RemoteItem) {
+        guard item.kind != .bucket else { return }
         itemToRename = item
         renameText = item.name
         showRenameAlert = true
     }
 
     func executeRename() async {
-        guard let service, let bucket = currentBucket,
-              let item = itemToRename else { return }
-        let newName = renameText.trimmingCharacters(in: .whitespaces)
-        guard !newName.isEmpty, newName != item.name else { return }
+        guard let service, let bucket = currentBucket, let item = itemToRename else { return }
+        itemToRename = nil
+        let newName = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard newName != item.name else { return }
+        guard RemotePath.isValidItemName(newName) else {
+            error = "\"\(renameText)\" is not a valid name. Names cannot be empty or contain \"/\"."
+            return
+        }
+        guard !items.contains(where: { $0.name == newName }) else {
+            error = "An item named \"\(newName)\" already exists here."
+            return
+        }
 
-        let prefix = currentPrefix ?? (isSFTP ? "/" : "")
+        let newPath = childPath(named: newName, isDirectory: item.isDirectory && isS3)
         do {
-            if item.isDirectory {
-                if isSFTP {
-                    let oldPath = item.id
-                    let basePath = prefix.hasSuffix("/") ? prefix : prefix + "/"
-                    let newPath = basePath + newName
-                    try await service.renameItem(container: bucket, oldPath: oldPath, newPath: newPath, isDirectory: true)
-                } else {
-                    let oldPrefix = item.id
-                    let newPrefix = prefix + newName + "/"
-                    try await service.renameItem(container: bucket, oldPath: oldPrefix, newPath: newPrefix, isDirectory: true)
-                }
-            } else {
-                if isSFTP {
-                    let basePath = prefix.hasSuffix("/") ? prefix : prefix + "/"
-                    let newPath = basePath + newName
-                    try await service.renameItem(container: bucket, oldPath: item.id, newPath: newPath, isDirectory: false)
-                } else {
-                    let newKey = prefix + newName
-                    try await service.renameItem(container: bucket, oldPath: item.id, newPath: newKey, isDirectory: false)
-                }
-            }
+            try await service.renameItem(container: bucket, oldPath: item.id, newPath: newPath, isDirectory: item.isDirectory)
             await refresh()
         } catch {
             self.error = describeServiceError(error)
         }
-        itemToRename = nil
     }
 
     // MARK: - Clipboard (Copy/Move) — S3 only
 
     func copyItems() {
-        guard canCopyPaste, let bucket = currentBucket else { return }
-        let selected = items.filter { selectedItemIDs.contains($0.id) }
-        guard !selected.isEmpty else { return }
-        clipboard = ClipboardState(
-            items: selected,
-            sourceBucket: bucket,
-            sourcePrefix: currentPrefix,
-            operation: .copy
-        )
+        setClipboard(.copy)
     }
 
     func cutItems() {
-        guard canCopyPaste, let bucket = currentBucket else { return }
-        let selected = items.filter { selectedItemIDs.contains($0.id) }
+        setClipboard(.cut)
+    }
+
+    private func setClipboard(_ operation: ClipboardOperation) {
+        guard canCopyPaste, let bucket = currentBucket, let connectionID else { return }
+        let selected = items.filter { selectedItemIDs.contains($0.id) && $0.kind != .bucket }
         guard !selected.isEmpty else { return }
         clipboard = ClipboardState(
             items: selected,
+            connectionID: connectionID,
             sourceBucket: bucket,
             sourcePrefix: currentPrefix,
-            operation: .cut
+            operation: operation
         )
     }
 
+    var canPaste: Bool {
+        canCopyPaste && currentBucket != nil && clipboard?.connectionID == connectionID && clipboard != nil
+    }
+
     func paste() async {
-        guard canCopyPaste, let service, let bucket = currentBucket,
-              let clip = clipboard else { return }
-        let destPrefix = currentPrefix ?? ""
+        guard canPaste, let service, let bucket = currentBucket, let clip = clipboard else { return }
+        let destinationPrefix = currentPrefix ?? ""
+        let sameLocation = clip.sourceBucket == bucket && (clip.sourcePrefix ?? "") == destinationPrefix
+
+        // Moving into the same folder is a no-op; never copy-then-delete onto the same key.
+        if clip.operation == .cut && sameLocation {
+            clipboard = nil
+            return
+        }
 
         do {
             for item in clip.items {
-                if item.isDirectory {
-                    let destFolderPrefix = destPrefix + item.name + "/"
-                    try await service.copyItem(container: clip.sourceBucket, sourcePath: item.id, destinationPath: destFolderPrefix, isDirectory: true)
-                } else {
-                    let destKey = destPrefix + item.name
-                    try await service.copyItem(container: bucket, sourcePath: item.id, destinationPath: destKey, isDirectory: false)
+                let name = sameLocation ? uniqueCopyName(for: item.name) : item.name
+                let destination = destinationPrefix + name + (item.isDirectory ? "/" : "")
+                if item.isDirectory && clip.sourceBucket == bucket && RemotePath.isSameOrDescendant(destination, of: item.id) {
+                    throw S3ServiceError.copyIntoItself(source: item.name)
                 }
-            }
-
-            if clip.operation == .cut {
-                for item in clip.items {
+                try await service.copyItem(
+                    sourceContainer: clip.sourceBucket,
+                    sourcePath: item.id,
+                    destinationContainer: bucket,
+                    destinationPath: destination,
+                    isDirectory: item.isDirectory
+                )
+                if clip.operation == .cut {
                     try await service.deleteItem(container: clip.sourceBucket, path: item.id, isDirectory: item.isDirectory)
                 }
+            }
+            if clip.operation == .cut {
                 clipboard = nil
             }
-
             await refresh()
         } catch {
-            self.error = describeServiceError(error)
+            // Refresh first: starting a new listing clears `error`, which would hide this one.
+            let message = describeServiceError(error)
+            await refresh()
+            self.error = message
         }
+    }
+
+    /// "report.pdf" → "report copy.pdf", "report copy 2.pdf", … (Finder's convention).
+    private func uniqueCopyName(for name: String) -> String {
+        let existing = Set(items.map(\.name))
+        let ext = (name as NSString).pathExtension
+        let stem = ext.isEmpty ? name : (name as NSString).deletingPathExtension
+        var candidate = ext.isEmpty ? "\(stem) copy" : "\(stem) copy.\(ext)"
+        var counter = 2
+        while existing.contains(candidate) {
+            candidate = ext.isEmpty ? "\(stem) copy \(counter)" : "\(stem) copy \(counter).\(ext)"
+            counter += 1
+        }
+        return candidate
     }
 
     // MARK: - Bookmarks
@@ -639,31 +795,20 @@ final class BrowserState {
     func bookmarkCurrentLocation() {
         guard let connectionID, let bucket = currentBucket else { return }
         let name = pathComponents.last ?? bucket
-        let bookmark = Bookmark(
+        BookmarkStore.shared.add(Bookmark(
             connectionID: connectionID,
             name: name,
             bucket: bucket,
             prefix: currentPrefix
-        )
-        BookmarkStore.shared.add(bookmark)
+        ))
     }
 
     func navigateToBookmark(_ bookmark: Bookmark) async {
+        guard bookmark.connectionID == connectionID else { return }
         currentBucket = bookmark.bucket
         currentPrefix = bookmark.prefix
-        if isSFTP {
-            pathComponents = ["/"]
-            if let prefix = bookmark.prefix {
-                let parts = prefix.split(separator: "/").map(String.init)
-                pathComponents.append(contentsOf: parts)
-            }
-        } else {
-            pathComponents = [bookmark.bucket]
-            if let prefix = bookmark.prefix {
-                let parts = prefix.split(separator: "/").map(String.init)
-                pathComponents.append(contentsOf: parts)
-            }
-        }
+        let parts = bookmark.prefix?.split(separator: "/").map(String.init) ?? []
+        pathComponents = (isSFTP ? ["/"] : [bookmark.bucket]) + parts
         await refresh()
     }
 
@@ -672,19 +817,24 @@ final class BrowserState {
     func editItem(_ item: RemoteItem) async {
         guard let service, let bucket = currentBucket, item.isTextEditable else { return }
         editingItem = item
+        editorText = ""
+        editorOriginalText = ""
         editorError = nil
         isEditorLoading = true
         showTextEditor = true
 
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("DriftEditor", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        let tempURL = tempDir.appendingPathComponent(item.name)
+        let folder = AppPaths.temporaryDirectory("DriftEditor/\(UUID().uuidString)")
+        let tempURL = folder.appendingPathComponent(RemotePath.safeLocalComponent(item.name))
+        editorFileURL = tempURL
 
         do {
             try await service.download(container: bucket, remotePath: item.id, to: tempURL, progress: nil)
             let text = try String(contentsOf: tempURL, encoding: .utf8)
+            guard editingItem?.id == item.id else { return }
             editorText = text
             editorOriginalText = text
+        } catch is CocoaError {
+            editorError = "The file is not valid UTF-8 text and cannot be edited here."
         } catch {
             editorError = describeServiceError(error)
         }
@@ -692,19 +842,17 @@ final class BrowserState {
     }
 
     func saveEditedItem() async {
-        guard let service, let bucket = currentBucket, let item = editingItem else { return }
+        guard let service, let bucket = currentBucket, let item = editingItem, let tempURL = editorFileURL else { return }
         isEditorSaving = true
         editorError = nil
 
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("DriftEditor", isDirectory: true)
-        let tempURL = tempDir.appendingPathComponent(item.name)
-
         do {
-            try editorText.write(to: tempURL, atomically: true, encoding: .utf8)
+            let textToSave = editorText
+            try textToSave.write(to: tempURL, atomically: true, encoding: .utf8)
             try await service.upload(localURL: tempURL, container: bucket, remotePath: item.id, progress: nil)
-            editorOriginalText = editorText
-            showTextEditor = false
-            editingItem = nil
+            editorOriginalText = textToSave
+            closeEditor()
+            await refresh()
         } catch {
             editorError = describeServiceError(error)
         }
@@ -717,6 +865,10 @@ final class BrowserState {
         editorText = ""
         editorOriginalText = ""
         editorError = nil
+        if let folder = editorFileURL?.deletingLastPathComponent() {
+            try? FileManager.default.removeItem(at: folder)
+        }
+        editorFileURL = nil
     }
 
     var editorHasUnsavedChanges: Bool {
@@ -724,17 +876,6 @@ final class BrowserState {
     }
 
     // MARK: - Private Helpers
-
-    private func shutdownOldService() async {
-        if let oldService = service, let oldID = connectionID {
-            ServiceRegistry.shared.unregister(connectionID: oldID)
-            try? await oldService.shutdown()
-        }
-        service = nil
-        connectionID = nil
-        connectionType = nil
-        serviceCapabilities = nil
-    }
 
     private func describeServiceError(_ error: Error) -> String {
         switch connectionType {

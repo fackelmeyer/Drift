@@ -40,7 +40,8 @@ struct VersionListView: View {
                     bucket: bucket,
                     key: key,
                     connectionID: connectionID,
-                    onReload: { Task { await loadVersions() } }
+                    onReload: { Task { await loadVersions() } },
+                    onError: { error = $0 }
                 )
             }
         }
@@ -68,6 +69,9 @@ struct VersionRow: View {
     let key: String
     let connectionID: UUID?
     let onReload: () -> Void
+    let onError: (String) -> Void
+
+    @State private var isRestoring = false
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -80,7 +84,7 @@ struct VersionRow: View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text(version.id.prefix(12) + "…")
+                    Text(version.id.count > 12 ? version.id.prefix(12) + "…" : version.id)
                         .font(.system(.caption, design: .monospaced))
                     if version.isLatest {
                         Text("Latest")
@@ -118,6 +122,8 @@ struct VersionRow: View {
                 }
                 .font(.caption)
                 .buttonStyle(.bordered)
+                .disabled(isRestoring)
+                .help("Copy this version over the current one. The current version stays in the history.")
             }
         }
         .padding(.vertical, 2)
@@ -126,11 +132,13 @@ struct VersionRow: View {
     private func restoreVersion() async {
         guard let connectionID,
               let service = ServiceRegistry.shared.s3Service(for: connectionID) else { return }
+        isRestoring = true
+        defer { isRestoring = false }
         do {
             try await service.restoreObjectVersion(bucket: bucket, key: key, versionId: version.id)
             onReload()
         } catch {
-            // Error is shown via the parent
+            onError("Restore failed: \(S3ServiceError.describe(error))")
         }
     }
 }

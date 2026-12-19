@@ -1,15 +1,14 @@
 import QuickLook
 import SwiftUI
-import ComposableArchitecture
 import UniformTypeIdentifiers
 
 struct BrowserView: View {
     @Bindable var state: BrowserState
-    let transferStore: StoreOf<TransferFeature>
+    let transferQueue: TransferQueue
 
     var body: some View {
         browserContent
-            .modifier(BrowserDialogsModifier(state: state, transferStore: transferStore))
+            .modifier(BrowserDialogsModifier(state: state, transferQueue: transferQueue))
     }
 
     @ViewBuilder
@@ -23,19 +22,23 @@ struct BrowserView: View {
                 Divider()
             }
 
+            // Action errors must not replace the listing the user is working in.
+            if let error = state.error, !state.items.isEmpty, state.isConnected, !state.isLoading {
+                BrowserErrorBanner(message: error) { state.error = nil }
+                Divider()
+            }
+
             if state.isLoading {
-                ProgressView("Loading…")
+                ProgressView(state.isConnecting ? "Connecting…" : "Loading…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let error = state.error {
-                BrowserErrorView(error: error) {
-                    Task { await state.refresh() }
-                }
-            } else if state.items.isEmpty {
-                BrowserEmptyView {
-                    state.showUploadPicker = true
-                }
+            } else if let error = state.error, state.items.isEmpty || !state.isConnected {
+                BrowserErrorView(error: error, onRetry: state.isConnected ? { Task { await state.refresh() } } : nil)
+            } else if state.items.isEmpty && state.isConnected {
+                BrowserEmptyView(onUpload: state.currentBucket == nil ? nil : { state.showUploadPicker = true })
+            } else if !state.isConnected {
+                BrowserDisconnectedView()
             } else {
-                FileTableView(state: state, transferStore: transferStore)
+                FileTableView(state: state, transferQueue: transferQueue)
             }
         }
         .overlay {
@@ -53,7 +56,7 @@ struct BrowserView: View {
 /// Bundles all alerts, sheets, and overlays to keep BrowserView body lean for the type checker.
 struct BrowserDialogsModifier: ViewModifier {
     @Bindable var state: BrowserState
-    let transferStore: StoreOf<TransferFeature>
+    let transferQueue: TransferQueue
 
     func body(content: Content) -> some View {
         content
@@ -71,6 +74,7 @@ struct BrowserDialogsModifier: ViewModifier {
                     state.newFolderName = ""
                     Task { await state.createFolder(name: name) }
                 }
+                .disabled(!RemotePath.isValidItemName(state.newFolderName))
                 Button("Cancel", role: .cancel) {
                     state.newFolderName = ""
                 }
@@ -80,6 +84,7 @@ struct BrowserDialogsModifier: ViewModifier {
                 Button("Rename") {
                     Task { await state.executeRename() }
                 }
+                .disabled(!RemotePath.isValidItemName(state.renameText))
                 Button("Cancel", role: .cancel) {
                     state.itemToRename = nil
                 }
@@ -125,27 +130,11 @@ struct BrowserDialogsModifier: ViewModifier {
     }
 
     private func handleUpload(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result else { return }
-        guard let bucket = state.currentBucket else { return }
-        guard let connectionID = state.activeConnectionID else { return }
-        let prefix = state.currentPrefix ?? ""
-
-        for url in urls {
-            let remotePath: String
-            if state.isSFTP {
-                let basePath = prefix.hasSuffix("/") ? prefix : prefix + "/"
-                remotePath = basePath + url.lastPathComponent
-            } else {
-                remotePath = prefix + url.lastPathComponent
-            }
-            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-            transferStore.send(.queueUpload(
-                connectionID: connectionID,
-                localURL: url,
-                container: bucket,
-                remotePath: remotePath,
-                totalBytes: fileSize
-            ))
+        switch result {
+        case .success(let urls):
+            Task { await state.queueUploads(of: urls, into: transferQueue) }
+        case .failure(let error):
+            state.error = "Could not open the selected files: \(error.localizedDescription)"
         }
     }
 }
@@ -214,7 +203,7 @@ struct BreadcrumbBar: View {
 
 struct FileTableView: View {
     @Bindable var state: BrowserState
-    let transferStore: StoreOf<TransferFeature>
+    let transferQueue: TransferQueue
 
     var body: some View {
         tableWithModifiers
@@ -222,12 +211,11 @@ struct FileTableView: View {
 
     private var tableWithModifiers: some View {
         baseTable
-            .dropDestination(for: URL.self) { urls, _ in
-                handleDropUpload(urls)
-                return true
+            .dropDestination(for: URL.self) { (urls: [URL], _: CGPoint) -> Bool in
+                return handleDropUpload(urls)
             }
             .contextMenu(forSelectionType: String.self) { ids in
-                FileContextMenu(state: state, transferStore: transferStore, selectedIDs: ids)
+                FileContextMenu(state: state, transferQueue: transferQueue, selectedIDs: ids)
             } primaryAction: { ids in
                 handlePrimaryAction(ids)
             }
@@ -309,7 +297,7 @@ struct FileTableView: View {
     }
 
     private func handleDeleteKey() -> KeyPress.Result {
-        let selected = state.items.filter { state.selectedItemIDs.contains($0.id) }
+        let selected = state.selectedItems.filter { $0.kind != .bucket }
         if !selected.isEmpty {
             state.confirmDelete(selected)
             return .handled
@@ -332,29 +320,11 @@ struct FileTableView: View {
 
     // MARK: - Drag & Drop
 
-    private func handleDropUpload(_ urls: [URL]) {
-        guard let bucket = state.currentBucket else { return }
-        guard let connectionID = state.activeConnectionID else { return }
-        let prefix = state.currentPrefix ?? ""
-
-        for url in urls {
-            guard url.isFileURL else { continue }
-            let remotePath: String
-            if state.isSFTP {
-                let basePath = prefix.hasSuffix("/") ? prefix : prefix + "/"
-                remotePath = basePath + url.lastPathComponent
-            } else {
-                remotePath = prefix + url.lastPathComponent
-            }
-            let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int64) ?? 0
-            transferStore.send(.queueUpload(
-                connectionID: connectionID,
-                localURL: url,
-                container: bucket,
-                remotePath: remotePath,
-                totalBytes: fileSize
-            ))
-        }
+    /// Returns `false` when there is no folder to upload into (e.g. the bucket list is showing).
+    private func handleDropUpload(_ urls: [URL]) -> Bool {
+        guard state.currentBucket != nil else { return false }
+        Task { await state.queueUploads(of: urls, into: transferQueue) }
+        return true
     }
 }
 
@@ -362,11 +332,11 @@ struct FileTableView: View {
 
 struct FileContextMenu: View {
     var state: BrowserState
-    let transferStore: StoreOf<TransferFeature>
+    let transferQueue: TransferQueue
     let selectedIDs: Set<String>
 
     private var downloader: DownloadCoordinator {
-        DownloadCoordinator(state: state, transferStore: transferStore)
+        DownloadCoordinator(state: state, transferQueue: transferQueue)
     }
 
     var body: some View {
@@ -383,10 +353,12 @@ struct FileContextMenu: View {
 
     @ViewBuilder
     private var emptyAreaMenu: some View {
-        Button("New Folder") { state.showNewFolderAlert = true }
-        Button("Upload Files…") { state.showUploadPicker = true }
-        if state.canCopyPaste, state.clipboard != nil {
-            Button("Paste") { Task { await state.paste() } }
+        if state.currentBucket != nil {
+            Button("New Folder") { state.showNewFolderAlert = true }
+            Button("Upload Files…") { state.showUploadPicker = true }
+            if state.canPaste {
+                Button("Paste") { Task { await state.paste() } }
+            }
         }
     }
 
@@ -395,7 +367,11 @@ struct FileContextMenu: View {
         if item.isDirectory {
             Button("Open") {
                 Task {
-                    await state.navigateToFolder(item.id)
+                    if item.kind == .bucket {
+                        await state.navigateToBucket(item.id)
+                    } else {
+                        await state.navigateToFolder(item.id)
+                    }
                 }
             }
             if item.kind == .folder {
@@ -415,18 +391,22 @@ struct FileContextMenu: View {
                 Button("Share Link…") { Task { await state.generatePresignedURL(for: item) } }
             }
         }
-        Divider()
-        Button("Rename…") { state.startRename(item) }
-        if state.canCopyPaste {
-            clipboardMenu(for: [item])
+        if item.kind != .bucket {
+            Divider()
+            Button("Rename…") { state.startRename(item) }
+            if state.canCopyPaste {
+                clipboardMenu(for: [item])
+            }
         }
         Divider()
-        Button("Copy Key") {
+        Button(state.isSFTP ? "Copy Path" : "Copy Key") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(item.id, forType: .string)
         }
-        Divider()
-        Button("Delete…", role: .destructive) { state.confirmDelete([item]) }
+        if item.kind != .bucket {
+            Divider()
+            Button("Delete…", role: .destructive) { state.confirmDelete([item]) }
+        }
     }
 
     @ViewBuilder
@@ -436,12 +416,14 @@ struct FileContextMenu: View {
             Button("Download as ZIP…") { downloader.downloadAsZip(items) }
             Divider()
         }
-        if state.canCopyPaste {
+        if state.canCopyPaste, state.currentBucket != nil {
             clipboardMenu(for: items)
             Divider()
         }
-        Button("Delete \(items.count) Items…", role: .destructive) {
-            state.confirmDelete(items)
+        if state.currentBucket != nil {
+            Button("Delete \(items.count) Items…", role: .destructive) {
+                state.confirmDelete(items)
+            }
         }
     }
 
@@ -455,7 +437,7 @@ struct FileContextMenu: View {
             state.selectedItemIDs = Set(items.map(\.id))
             state.cutItems()
         }
-        if state.clipboard != nil {
+        if state.canPaste {
             Button("Paste") { Task { await state.paste() } }
         }
     }
@@ -464,15 +446,29 @@ struct FileContextMenu: View {
 // MARK: - Empty / Error States
 
 struct BrowserEmptyView: View {
-    let onUpload: () -> Void
+    /// `nil` when there is no folder to upload into (an empty bucket list).
+    let onUpload: (() -> Void)?
 
     var body: some View {
         ContentUnavailableView {
             Label("No Items", systemImage: "tray")
         } description: {
-            Text("This location is empty.")
+            Text(onUpload == nil ? "No buckets found for these credentials." : "This location is empty.")
         } actions: {
-            Button("Upload Files", action: onUpload)
+            if let onUpload {
+                Button("Upload Files", action: onUpload)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct BrowserDisconnectedView: View {
+    var body: some View {
+        ContentUnavailableView {
+            Label("Not Connected", systemImage: "network.slash")
+        } description: {
+            Text("Double-click a connection in the sidebar to browse it.")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -480,17 +476,42 @@ struct BrowserEmptyView: View {
 
 struct BrowserErrorView: View {
     let error: String
-    let onRetry: () -> Void
+    let onRetry: (() -> Void)?
 
     var body: some View {
         ContentUnavailableView {
             Label("Error", systemImage: "exclamationmark.triangle")
         } description: {
             Text(error)
+                .textSelection(.enabled)
         } actions: {
-            Button("Retry", action: onRetry)
+            if let onRetry {
+                Button("Retry", action: onRetry)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Non-blocking banner for errors of actions (rename, delete, paste) while a listing is visible.
+struct BrowserErrorBanner: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.callout)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Dismiss", action: onDismiss)
+                .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(.orange.opacity(0.12))
     }
 }
 
@@ -512,6 +533,10 @@ struct PresignedURLSheet: View {
                 Text("7 days").tag(604800)
             }
             .pickerStyle(.segmented)
+            // The URL embeds its expiry in the signature, so a new duration needs a new signature.
+            .onChange(of: state.presignedURLExpiration) {
+                Task { await state.regeneratePresignedURL() }
+            }
 
             if let url = state.presignedURL {
                 GroupBox {
@@ -529,9 +554,9 @@ struct PresignedURLSheet: View {
             }
 
             Button("Done") {
-                state.showPresignedURLSheet = false
-                state.presignedURL = nil
+                state.dismissPresignedURL()
             }
+            .keyboardShortcut(.defaultAction)
         }
         .padding(20)
         .frame(width: 500)

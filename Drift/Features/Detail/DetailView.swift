@@ -10,7 +10,8 @@ struct DetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     // Thumbnail preview
-                    if let imageData = browserState?.previewImageData,
+                    if item.isImage,
+                       let imageData = browserState?.previewImageData,
                        let nsImage = NSImage(data: imageData) {
                         Image(nsImage: nsImage)
                             .resizable()
@@ -49,25 +50,30 @@ struct DetailView: View {
                     actionsSection(item)
 
                     // Tags (S3 files only)
-                    if !item.isDirectory && browserState?.canEditTags == true {
+                    // `.id` gives each object fresh @State: without it, tags loaded for the
+                    // previously selected file would stay on screen and "Save Tags" would
+                    // write them onto the newly selected object.
+                    if !item.isDirectory && browserState?.canEditTags == true, let bucket = browserState?.currentBucket {
                         Divider()
                         TagsSection(
-                            bucket: browserState?.currentBucket ?? "",
+                            bucket: bucket,
                             key: item.id,
                             connectionID: browserState?.activeConnectionID
                         )
+                        .id("tags-\(bucket)-\(item.id)")
                     }
 
                     // Versions (S3 files only)
-                    if !item.isDirectory && browserState?.canViewVersions == true {
+                    if !item.isDirectory && browserState?.canViewVersions == true, let bucket = browserState?.currentBucket {
                         Divider()
                         DisclosureGroup("Versions") {
                             VersionListView(
-                                bucket: browserState?.currentBucket ?? "",
+                                bucket: bucket,
                                 key: item.id,
                                 connectionID: browserState?.activeConnectionID
                             )
                         }
+                        .id("versions-\(bucket)-\(item.id)")
                     }
 
                     Spacer()
@@ -92,7 +98,7 @@ struct DetailView: View {
             Text("Information")
                 .font(.headline)
 
-            MetadataRow(label: "Key", value: item.id)
+            MetadataRow(label: browserState?.isSFTP == true ? "Path" : "Key", value: item.id)
             MetadataRow(label: "Size", value: item.displaySize)
             MetadataRow(label: "Modified", value: item.displayDate)
 
@@ -133,10 +139,10 @@ struct DetailView: View {
                     }
                 }
 
-                if browserState?.isS3 == true {
+                if browserState?.isS3 == true, let bucket = browserState?.currentBucket, item.kind != .bucket {
                     Button {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString("s3://\(item.id)", forType: .string)
+                        NSPasteboard.general.setString("s3://\(bucket)/\(item.id)", forType: .string)
                     } label: {
                         Label("Copy S3 URI", systemImage: "doc.on.doc")
                     }
@@ -181,9 +187,25 @@ struct TagsSection: View {
     let connectionID: UUID?
 
     @State private var tags: [TagEntry] = []
+    @State private var savedTags: [TagEntry] = []
     @State private var isLoading = false
     @State private var error: String?
     @State private var isSaving = false
+
+    /// S3 allows at most 10 tags per object, keys up to 128 and values up to 256 characters.
+    private static let maxTags = 10
+
+    private var validationMessage: String? {
+        let keys = tags.map { $0.key.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if Set(keys).count != keys.count { return "Tag keys must be unique" }
+        if tags.contains(where: { $0.key.count > 128 }) { return "Tag keys can have at most 128 characters" }
+        if tags.contains(where: { $0.value.count > 256 }) { return "Tag values can have at most 256 characters" }
+        return nil
+    }
+
+    private var hasChanges: Bool {
+        tags.map { [$0.key, $0.value] } != savedTags.map { [$0.key, $0.value] }
+    }
 
     struct TagEntry: Identifiable {
         let id = UUID()
@@ -197,7 +219,7 @@ struct TagsSection: View {
                 Text("Tags")
                     .font(.headline)
                 Spacer()
-                if tags.count < 10 {
+                if tags.count < Self.maxTags {
                     Button {
                         tags.append(TagEntry(key: "", value: ""))
                     } label: {
@@ -205,17 +227,20 @@ struct TagsSection: View {
                             .font(.caption)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Add tag")
                 }
             }
 
             if isLoading {
                 ProgressView()
-            } else if let error {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
             } else {
                 tagsList
+                if let message = error ?? validationMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
                 saveButton
             }
         }
@@ -242,6 +267,7 @@ struct TagsSection: View {
                         .font(.caption)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Remove tag")
             }
         }
         if tags.isEmpty {
@@ -264,7 +290,7 @@ struct TagsSection: View {
             }
         }
         .buttonStyle(.bordered)
-        .disabled(isSaving)
+        .disabled(isSaving || !hasChanges || validationMessage != nil)
     }
 
     private func loadTags() async {
@@ -275,6 +301,7 @@ struct TagsSection: View {
         do {
             let s3Tags = try await service.getObjectTags(bucket: bucket, key: key)
             tags = s3Tags.map { TagEntry(key: $0.key, value: $0.value) }
+            savedTags = tags
         } catch {
             self.error = S3ServiceError.describe(error)
         }
@@ -286,13 +313,17 @@ struct TagsSection: View {
               let service = ServiceRegistry.shared.s3Service(for: connectionID) else { return }
         isSaving = true
         error = nil
-        let validTags = tags.filter { !$0.key.isEmpty }
+        let validTags = tags
+            .map { TagEntry(key: $0.key.trimmingCharacters(in: .whitespaces), value: $0.value) }
+            .filter { !$0.key.isEmpty }
         do {
             try await service.putObjectTags(
                 bucket: bucket,
                 key: key,
                 tags: validTags.map { S3Service.S3Tag(key: $0.key, value: $0.value) }
             )
+            tags = validTags
+            savedTags = validTags
         } catch {
             self.error = S3ServiceError.describe(error)
         }

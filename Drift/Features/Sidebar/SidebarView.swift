@@ -14,6 +14,7 @@ struct SidebarView: View {
     @State private var showAddSFTPConnection = false
     @State private var editingS3Connection: S3Connection?
     @State private var editingSFTPConnection: SFTPConnection?
+    @State private var connectionPendingDeletion: Connection?
 
     var body: some View {
         List(selection: Binding(
@@ -57,6 +58,22 @@ struct SidebarView: View {
                 existingConnection: connection
             )
         }
+        .confirmationDialog(
+            "Delete \"\(connectionPendingDeletion?.name ?? "")\"?",
+            isPresented: Binding(
+                get: { connectionPendingDeletion != nil },
+                set: { if !$0 { connectionPendingDeletion = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: connectionPendingDeletion
+        ) { connection in
+            Button("Delete", role: .destructive) {
+                delete(connection)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The connection, its stored credentials and its bookmarks will be removed. Files on the server are not affected.")
+        }
     }
 
     // MARK: - S3 Section
@@ -91,8 +108,8 @@ struct SidebarView: View {
                         editingS3Connection = connection
                     }
 
-                    Button("Delete", role: .destructive) {
-                        deleteS3Connection(connection)
+                    Button("Delete…", role: .destructive) {
+                        connectionPendingDeletion = .s3(connection)
                     }
                 }
             }
@@ -131,8 +148,13 @@ struct SidebarView: View {
                         editingSFTPConnection = connection
                     }
 
-                    Button("Delete", role: .destructive) {
-                        deleteSFTPConnection(connection)
+                    Button("Reset Host Key") {
+                        KnownHostsStore.shared.forget(host: connection.host, port: connection.port)
+                    }
+                    .help("Forget the stored host key, e.g. after the server was reinstalled. The next connection trusts the key it presents.")
+
+                    Button("Delete…", role: .destructive) {
+                        connectionPendingDeletion = .sftp(connection)
                     }
                 }
             }
@@ -179,7 +201,7 @@ struct SidebarView: View {
         }
     }
 
-    // MARK: - S3 Actions
+    // MARK: - Actions
 
     private func connectToS3(_ connection: S3Connection) {
         do {
@@ -190,34 +212,30 @@ struct SidebarView: View {
         }
     }
 
-    private func deleteS3Connection(_ connection: S3Connection) {
-        if browserState.activeConnectionID == connection.id {
-            Task { await browserState.disconnect() }
-        }
-        try? KeychainService.deleteSecretKey(for: connection.id)
-        connectionStore.deleteByID(connection.id)
-    }
-
-    // MARK: - SFTP Actions
-
     private func connectToSFTP(_ connection: SFTPConnection) {
-        do {
-            let credential = try KeychainService.loadSecretKey(for: connection.id, serviceType: .sftp)
-            print("[SFTP Debug] Keychain loaded credential for \(connection.id), length: \(credential.count)")
-            Task { await browserState.connect(to: connection, credential: credential) }
-        } catch {
-            print("[SFTP Debug] Keychain load FAILED for \(connection.id): \(error)")
-            print("[SFTP Debug] Connecting with empty credential as fallback")
-            Task { await browserState.connect(to: connection, credential: "") }
-        }
+        // A key without passphrase has no keychain entry; an empty credential is correct then.
+        let credential = (try? KeychainService.loadSecretKey(for: connection.id, serviceType: .sftp)) ?? ""
+        Task { await browserState.connect(to: connection, credential: credential) }
     }
 
-    private func deleteSFTPConnection(_ connection: SFTPConnection) {
-        if browserState.activeConnectionID == connection.id {
-            Task { await browserState.disconnect() }
+    private func delete(_ connection: Connection) {
+        let id = connection.id
+        let serviceType: KeychainServiceType = connection.connectionType == .sftp ? .sftp : .s3
+        Task {
+            if browserState.activeConnectionID == id {
+                await browserState.disconnect()
+            } else {
+                // Not browsed, but it may still be registered for running transfers.
+                await ServiceRegistry.shared.shutdown(connectionID: id)
+            }
         }
-        try? KeychainService.deleteSecretKey(for: connection.id, serviceType: .sftp)
-        connectionStore.deleteByID(connection.id)
+        do {
+            try KeychainService.deleteSecretKey(for: id, serviceType: serviceType)
+        } catch {
+            browserState.error = "The connection was removed, but its credentials could not be deleted from the keychain: \(error.localizedDescription)"
+        }
+        BookmarkStore.shared.removeAll(for: id)
+        connectionStore.deleteByID(id)
     }
 }
 
@@ -255,7 +273,7 @@ struct SFTPConnectionRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: isConnected ? "server.rack" : "server.rack")
+            Image(systemName: "server.rack")
                 .foregroundStyle(isConnected ? .green : .secondary)
                 .font(.title3)
 
