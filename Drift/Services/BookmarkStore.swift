@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 @Observable
 @MainActor
@@ -7,14 +8,11 @@ final class BookmarkStore {
 
     var bookmarks: [Bookmark] = []
 
-    private let fileURL: URL = {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("Drift", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("bookmarks.json")
-    }()
+    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored private static let logger = Logger(subsystem: AppPaths.logSubsystem, category: "Bookmarks")
 
-    private init() {
+    init(fileURL: URL = AppPaths.supportFile("bookmarks.json")) {
+        self.fileURL = fileURL
         load()
     }
 
@@ -22,7 +20,12 @@ final class BookmarkStore {
         bookmarks.filter { $0.connectionID == connectionID }
     }
 
+    /// Adds a bookmark unless the same location is already bookmarked.
     func add(_ bookmark: Bookmark) {
+        let isDuplicate = bookmarks.contains {
+            $0.connectionID == bookmark.connectionID && $0.bucket == bookmark.bucket && $0.prefix == bookmark.prefix
+        }
+        guard !isDuplicate else { return }
         bookmarks.append(bookmark)
         save()
     }
@@ -32,13 +35,27 @@ final class BookmarkStore {
         save()
     }
 
+    /// Drops every bookmark of a deleted connection.
+    func removeAll(for connectionID: UUID) {
+        bookmarks.removeAll { $0.connectionID == connectionID }
+        save()
+    }
+
     private func load() {
         guard let data = try? Data(contentsOf: fileURL) else { return }
-        bookmarks = (try? JSONDecoder().decode([Bookmark].self, from: data)) ?? []
+        do {
+            bookmarks = try JSONDecoder().decode([Bookmark].self, from: data)
+        } catch {
+            Self.logger.error("Failed to load bookmarks: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func save() {
-        guard let data = try? JSONEncoder().encode(bookmarks) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        do {
+            let data = try JSONEncoder().encode(bookmarks)
+            try data.write(to: fileURL, options: .atomic)
+        } catch {
+            Self.logger.error("Failed to save bookmarks: \(error.localizedDescription, privacy: .public)")
+        }
     }
 }

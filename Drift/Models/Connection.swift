@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 // MARK: - S3 Provider Presets
 
@@ -127,13 +128,11 @@ enum Connection: Identifiable, Codable, Hashable, Sendable {
 final class ConnectionStore {
     var connections: [Connection] = []
 
-    private let fileURL: URL
+    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored private static let logger = Logger(subsystem: AppPaths.logSubsystem, category: "Connections")
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let driftDir = appSupport.appendingPathComponent("Drift", isDirectory: true)
-        try? FileManager.default.createDirectory(at: driftDir, withIntermediateDirectories: true)
-        self.fileURL = driftDir.appendingPathComponent("connections.json")
+    init(fileURL: URL = AppPaths.supportFile("connections.json")) {
+        self.fileURL = fileURL
         load()
     }
 
@@ -147,6 +146,10 @@ final class ConnectionStore {
         connections.compactMap { if case .sftp(let c) = $0 { return c } else { return nil } }
     }
 
+    func connection(withID id: UUID) -> Connection? {
+        connections.first { $0.id == id }
+    }
+
     // MARK: - Persistence
 
     func save() {
@@ -154,26 +157,25 @@ final class ConnectionStore {
             let data = try JSONEncoder().encode(connections)
             try data.write(to: fileURL, options: .atomic)
         } catch {
-            print("Failed to save connections: \(error)")
+            Self.logger.error("Failed to save connections: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: fileURL)
-            // Try new unified format first
-            connections = try JSONDecoder().decode([Connection].self, from: data)
-        } catch {
-            // Fall back: migrate old [S3Connection] format
-            do {
-                let data = try Data(contentsOf: fileURL)
-                let legacy = try JSONDecoder().decode([S3Connection].self, from: data)
-                connections = legacy.map { .s3($0) }
-                save() // Re-save in new format
-            } catch {
-                print("Failed to load connections: \(error)")
-            }
+        guard let data = try? Data(contentsOf: fileURL) else { return }
+        let decoder = JSONDecoder()
+        if let unified = try? decoder.decode([Connection].self, from: data) {
+            connections = unified
+        } else if let legacy = try? decoder.decode([S3Connection].self, from: data) {
+            // Migrate the pre-SFTP format ([S3Connection]) to [Connection].
+            connections = legacy.map { .s3($0) }
+            save()
+        } else {
+            // Keep the unreadable file instead of overwriting it with an empty list on the next save.
+            let backup = fileURL.appendingPathExtension("corrupt")
+            try? FileManager.default.removeItem(at: backup)
+            try? FileManager.default.copyItem(at: fileURL, to: backup)
+            Self.logger.error("Connections file unreadable; backed up to \(backup.lastPathComponent, privacy: .public)")
         }
     }
 
@@ -206,11 +208,6 @@ final class ConnectionStore {
     }
 
     // MARK: - Generic
-
-    func delete(_ connection: Connection) {
-        connections.removeAll { $0.id == connection.id }
-        save()
-    }
 
     func deleteByID(_ id: UUID) {
         connections.removeAll { $0.id == id }

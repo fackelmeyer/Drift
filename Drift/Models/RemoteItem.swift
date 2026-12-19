@@ -40,21 +40,39 @@ struct RemoteItem: Identifiable, Hashable, Sendable {
         kind == .folder || kind == .bucket
     }
 
+    private static let textExtensions: Set<String> = [
+        "txt", "md", "json", "xml", "yaml", "yml", "csv", "log",
+        "html", "css", "js", "ts", "py", "rb", "go", "rs", "swift",
+        "sh", "bash", "zsh", "toml", "ini", "cfg", "conf", "env",
+        "sql", "graphql", "proto",
+    ]
+
+    /// Extension-less or dot files that are plain text by convention.
+    private static let textFileNames: Set<String> = [
+        "dockerfile", "makefile", "readme", "license", ".env", ".gitignore",
+        ".dockerignore", ".editorconfig", ".htaccess", ".bashrc", ".zshrc", ".profile",
+    ]
+
+    /// Formats `NSImage` can decode, used for the detail thumbnail.
+    private static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "bmp", "tiff", "tif",
+    ]
+
+    private var lowercasedExtension: String {
+        (name as NSString).pathExtension.lowercased()
+    }
+
     var isTextEditable: Bool {
         guard kind == .file else { return false }
         guard let size, size <= 5 * 1024 * 1024 else { return false }
-        let ext = (name as NSString).pathExtension.lowercased()
-        return ["txt", "md", "json", "xml", "yaml", "yml", "csv", "log",
-                "html", "css", "js", "ts", "py", "rb", "go", "rs", "swift",
-                "sh", "bash", "zsh", "toml", "ini", "cfg", "conf", "env",
-                "sql", "graphql", "proto", "dockerfile"].contains(ext)
+        return Self.textExtensions.contains(lowercasedExtension)
+            || Self.textFileNames.contains(name.lowercased())
+            || name.lowercased().hasPrefix(".env.")
     }
 
-    var isPreviewable: Bool {
-        let ext = (name as NSString).pathExtension.lowercased()
-        return ["jpg", "jpeg", "png", "gif", "webp", "heic", "svg", "bmp", "tiff", "tif",
-                "pdf", "txt", "md", "json", "xml", "csv", "log",
-                "mp4", "mov", "mp3", "wav"].contains(ext)
+    /// Whether a small inline thumbnail can be shown in the detail pane.
+    var isImage: Bool {
+        kind == .file && Self.imageExtensions.contains(lowercasedExtension)
     }
 
     var displaySize: String {
@@ -76,8 +94,7 @@ struct RemoteItem: Identifiable, Hashable, Sendable {
     }
 
     private var fileIconName: String {
-        let ext = (name as NSString).pathExtension.lowercased()
-        switch ext {
+        switch lowercasedExtension {
         case "jpg", "jpeg", "png", "gif", "webp", "heic", "svg":
             return "photo"
         case "mp4", "mov", "avi", "mkv":

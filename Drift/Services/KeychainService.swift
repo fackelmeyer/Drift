@@ -145,9 +145,12 @@ enum KeychainService: Sendable {
         ]
         let legacyStatus = SecItemDelete(legacyQuery as CFDictionary)
 
-        guard status == errSecSuccess || status == errSecItemNotFound
-           || legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound else {
-            throw KeychainError.unexpectedStatus(status)
+        // Both deletions must succeed (or find nothing); otherwise a secret may be left behind.
+        // Unsigned builds cannot use the data protection keychain at all, so nothing can be stored there.
+        let dataProtectionOK = [errSecSuccess, errSecItemNotFound, errSecMissingEntitlement].contains(status)
+        guard dataProtectionOK else { throw KeychainError.unexpectedStatus(status) }
+        guard legacyStatus == errSecSuccess || legacyStatus == errSecItemNotFound else {
+            throw KeychainError.unexpectedStatus(legacyStatus)
         }
     }
 
