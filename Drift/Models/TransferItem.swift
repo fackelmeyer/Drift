@@ -30,8 +30,21 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
     let maxRetries: Int
     /// Set when this transfer belongs to a multi-file download (see `TransferGroup`).
     let groupID: UUID?
+    /// Earliest time an automatic retry may start (exponential backoff).
+    var notBefore: Date?
+    /// Security-scoped URL (file or folder picked by the user) that grants sandbox access to
+    /// `localURL` for uploads; access is held only while the transfer runs.
+    let accessRoot: URL?
 
     var canRetry: Bool { retryCount < maxRetries }
+
+    /// Resets progress and error state so the item can be queued again.
+    mutating func requeue(notBefore: Date? = nil) {
+        status = .queued
+        progress = 0
+        bytesTransferred = 0
+        self.notBefore = notBefore
+    }
 
     init(
         id: UUID = UUID(),
@@ -48,7 +61,8 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
         startedAt: Date = .now,
         retryCount: Int = 0,
         maxRetries: Int = 3,
-        groupID: UUID? = nil
+        groupID: UUID? = nil,
+        accessRoot: URL? = nil
     ) {
         self.id = id
         self.connectionID = connectionID
@@ -65,6 +79,7 @@ nonisolated struct TransferItem: Identifiable, Equatable, Sendable {
         self.retryCount = retryCount
         self.maxRetries = maxRetries
         self.groupID = groupID
+        self.accessRoot = accessRoot
     }
 
     var displayName: String {

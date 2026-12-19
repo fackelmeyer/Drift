@@ -1,8 +1,7 @@
 import SwiftUI
-import ComposableArchitecture
 
 struct TransferListView: View {
-    let store: StoreOf<TransferFeature>
+    let queue: TransferQueue
     @State private var selectedTab: TransferTab = .active
 
     enum TransferTab: String, CaseIterable {
@@ -27,9 +26,9 @@ struct TransferListView: View {
 
                 Spacer()
 
-                if selectedTab == .active && store.completedCount > 0 {
-                    Button("Clear Completed") {
-                        store.send(.clearCompleted)
+                if selectedTab == .active && queue.hasClearableItems {
+                    Button("Clear Finished") {
+                        queue.clearCompleted()
                     }
                     .buttonStyle(.plain)
                     .font(.caption)
@@ -46,12 +45,13 @@ struct TransferListView: View {
                 }
 
                 Button {
-                    store.send(.toggleTransferPanel)
+                    queue.toggleTransferPanel()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Hide Transfers")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -72,21 +72,21 @@ struct TransferListView: View {
 
     @ViewBuilder
     private var activeTransfersList: some View {
-        if store.transfers.isEmpty {
+        if queue.transfers.isEmpty && queue.groups.isEmpty {
             Text("No transfers")
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             List {
-                ForEach(store.groups) { group in
+                ForEach(queue.groups) { group in
                     TransferGroupRowView(
                         group: group,
-                        members: store.transfers.filter { $0.groupID == group.id },
-                        onCancel: { store.send(.cancelGroup(id: group.id)) },
-                        onRetry: { store.send(.retryGroup(id: group.id)) }
+                        members: queue.transfers.filter { $0.groupID == group.id },
+                        onCancel: { queue.cancelGroup(id: group.id) },
+                        onRetry: { queue.retryGroup(id: group.id) }
                     )
                 }
-                ForEach(store.ungroupedTransfers) { transfer in
+                ForEach(queue.ungroupedTransfers) { transfer in
                     transferRow(transfer)
                 }
             }
@@ -98,13 +98,13 @@ struct TransferListView: View {
         TransferRowView(transfer: transfer) { action in
             switch action {
             case .pause:
-                store.send(.pause(id: transfer.id))
+                queue.pause(id: transfer.id)
             case .resume:
-                store.send(.resume(id: transfer.id))
+                queue.resume(id: transfer.id)
             case .cancel:
-                store.send(.cancel(id: transfer.id))
+                queue.cancel(id: transfer.id)
             case .retry:
-                store.send(.retry(id: transfer.id))
+                queue.retry(id: transfer.id)
             }
         }
     }
@@ -264,6 +264,7 @@ struct TransferGroupRowView: View {
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Hide files" : "Show files")
                     .foregroundStyle(.secondary)
                     .help("Show individual files")
                 }
@@ -275,12 +276,14 @@ struct TransferGroupRowView: View {
                         Image(systemName: "magnifyingglass")
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Show in Finder")
                     .help("Show in Finder")
                 } else if group.status.isFailed && failedCount > 0 {
                     Button(action: onRetry) {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Retry failed files")
                     .foregroundStyle(.orange)
                     .help("Retry failed files")
                 } else if group.status == .transferring {
@@ -289,6 +292,7 @@ struct TransferGroupRowView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel("Cancel download")
                 }
             }
         }
@@ -396,17 +400,20 @@ struct TransferRowView: View {
                         Image(systemName: "pause.fill")
                     }
                     .buttonStyle(.plain)
-                } else if transfer.status == .paused || transfer.status == .queued {
+                    .accessibilityLabel("Pause")
+                } else if transfer.status == .paused {
                     Button { onAction(.resume) } label: {
                         Image(systemName: "play.fill")
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Resume")
                 } else if transfer.status == .failed {
                     Button { onAction(.retry) } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.orange)
+                    .accessibilityLabel("Retry")
                 }
 
                 if !transfer.isTerminal {
@@ -415,6 +422,7 @@ struct TransferRowView: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel("Cancel")
                 }
             }
         }
@@ -433,7 +441,11 @@ struct TransferRowView: View {
 
     private var statusText: String {
         switch transfer.status {
-        case .queued: return "Queued"
+        case .queued:
+            if let notBefore = transfer.notBefore, notBefore > .now {
+                return "Retrying shortly — \(transfer.error ?? "transfer failed")"
+            }
+            return "Queued"
         case .active:
             let percent = Int(transfer.progress * 100)
             let transferred = FileSize.formatted(bytes: transfer.bytesTransferred)

@@ -1,11 +1,10 @@
 import SwiftUI
-import ComposableArchitecture
 
 struct MainWindow: View {
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @Bindable var connectionStore: ConnectionStore
     @Bindable var browserState: BrowserState
-    let transferStore: StoreOf<TransferFeature>
+    let transferQueue: TransferQueue
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
@@ -17,7 +16,7 @@ struct MainWindow: View {
         } content: {
             BrowserView(
                 state: browserState,
-                transferStore: transferStore
+                transferQueue: transferQueue
             )
             .navigationSplitViewColumnWidth(min: 300, ideal: 500)
         } detail: {
@@ -28,17 +27,17 @@ struct MainWindow: View {
                 toolbarItems
             }
         }
-        .navigationTitle(browserState.currentBucket ?? "Drift")
+        .navigationTitle(browserState.isSFTP ? (browserState.pathComponents.last ?? "Drift") : (browserState.currentBucket ?? "Drift"))
         .navigationSubtitle(browserState.currentPrefix ?? "")
         .overlay(alignment: .bottom) {
-            if transferStore.showTransferPanel {
-                TransferListView(store: transferStore)
+            if transferQueue.showTransferPanel {
+                TransferListView(queue: transferQueue)
                     .frame(height: 200)
                     .background(.ultraThinMaterial)
                     .transition(.move(edge: .bottom))
             }
         }
-        .animation(.easeInOut(duration: 0.25), value: transferStore.showTransferPanel)
+        .animation(.easeInOut(duration: 0.25), value: transferQueue.showTransferPanel)
         .searchable(text: $browserState.searchText, placement: .toolbar, prompt: "Filter files…")
         .sheet(isPresented: $browserState.showSyncSheet) {
             SyncView(
@@ -52,18 +51,23 @@ struct MainWindow: View {
 
     @ViewBuilder
     private var toolbarItems: some View {
+        // ⌘R lives in the app's command menu; a second binding here would conflict.
         Button {
             Task { await browserState.refresh() }
         } label: {
             Label("Refresh", systemImage: "arrow.clockwise")
         }
-        .keyboardShortcut("r")
+        .disabled(!browserState.isConnected)
+        .help("Refresh (⌘R)")
 
         Button {
             browserState.showNewFolderAlert = true
         } label: {
             Label("New Folder", systemImage: "folder.badge.plus")
         }
+        .keyboardShortcut("n", modifiers: [.command, .shift])
+        .disabled(browserState.currentBucket == nil)
+        .help("New Folder (⇧⌘N)")
 
         Button {
             browserState.showUploadPicker = true
@@ -71,16 +75,18 @@ struct MainWindow: View {
             Label("Upload", systemImage: "arrow.up.doc")
         }
         .keyboardShortcut("u")
+        .disabled(browserState.currentBucket == nil)
+        .help("Upload Files (⌘U)")
 
         Button {
-            DownloadCoordinator(state: browserState, transferStore: transferStore)
+            DownloadCoordinator(state: browserState, transferQueue: transferQueue)
                 .download(browserState.selectedItems)
         } label: {
             Label("Download", systemImage: "arrow.down.doc")
         }
         .keyboardShortcut("d")
         .disabled(!browserState.canDownloadSelection)
-        .help("Download the selected files and folders")
+        .help("Download the selected files and folders (⌘D)")
 
         if browserState.canSync {
             Button {
@@ -92,10 +98,10 @@ struct MainWindow: View {
         }
 
         Button {
-            transferStore.send(.toggleTransferPanel)
+            transferQueue.toggleTransferPanel()
         } label: {
             Label("Transfers", systemImage: "arrow.up.arrow.down.circle")
         }
-        .badge(transferStore.activeCount)
+        .badge(transferQueue.activeCount)
     }
 }

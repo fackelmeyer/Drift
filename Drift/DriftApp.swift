@@ -6,24 +6,19 @@
 //
 
 import SwiftUI
-import ComposableArchitecture
 
 @main
 struct DriftApp: App {
     @State private var connectionStore = ConnectionStore()
     @State private var browserState = BrowserState()
-    private let transferStore = Store(
-        initialState: TransferFeature.State()
-    ) {
-        TransferFeature()
-    }
+    @State private var transferQueue = TransferQueue(maxConcurrent: AppSettings.shared.maxConcurrentTransfers)
 
     var body: some Scene {
         WindowGroup {
             MainWindow(
                 connectionStore: connectionStore,
                 browserState: browserState,
-                transferStore: transferStore
+                transferQueue: transferQueue
             )
             .frame(minWidth: 800, minHeight: 500)
         }
@@ -35,16 +30,18 @@ struct DriftApp: App {
                     Task { await browserState.refresh() }
                 }
                 .keyboardShortcut("r")
+                .disabled(!browserState.isConnected)
 
                 Button("Navigate Up") {
                     Task { await browserState.navigateUp() }
                 }
                 .keyboardShortcut(.upArrow, modifiers: [.command])
+                .disabled(!browserState.isConnected || browserState.pathComponents.isEmpty)
             }
         }
 
         Settings {
-            SettingsView(transferStore: transferStore)
+            SettingsView(transferQueue: transferQueue)
         }
     }
 }
@@ -52,8 +49,14 @@ struct DriftApp: App {
 // MARK: - Settings View
 
 struct SettingsView: View {
-    let transferStore: StoreOf<TransferFeature>
-    @State private var showFolderPicker = false
+    let transferQueue: TransferQueue
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "Version \(version) (\(build))"
+    }
 
     var body: some View {
         Form {
@@ -64,10 +67,10 @@ struct SettingsView: View {
                         get: { AppSettings.shared.maxConcurrentTransfers },
                         set: { newValue in
                             AppSettings.shared.maxConcurrentTransfers = newValue
-                            transferStore.send(.updateMaxConcurrent(newValue))
+                            transferQueue.updateMaxConcurrent(newValue)
                         }
                     ),
-                    in: 1...8
+                    in: AppSettings.concurrentTransferRange
                 )
 
                 HStack {
@@ -77,7 +80,7 @@ struct SettingsView: View {
                         Text(folder.lastPathComponent)
                             .foregroundStyle(.secondary)
                         Button("Clear") {
-                            AppSettings.shared.defaultDownloadFolder = nil
+                            AppSettings.shared.setDefaultDownloadFolder(nil)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.red)
@@ -105,7 +108,7 @@ struct SettingsView: View {
 
             Section("About") {
                 Text("Drift — S3 & SFTP Client")
-                Text("Version 0.1.0")
+                Text(appVersion)
                     .foregroundStyle(.secondary)
             }
         }
@@ -123,7 +126,7 @@ struct SettingsView: View {
         panel.message = "Choose default download folder"
 
         if panel.runModal() == .OK, let url = panel.url {
-            AppSettings.shared.defaultDownloadFolder = url
+            AppSettings.shared.setDefaultDownloadFolder(url)
         }
     }
 }
