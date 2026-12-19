@@ -9,7 +9,6 @@
 /* Begin PBXBuildFile section */
 		840DD5262F963633007D7F0A /* SotoS3 in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5252F963633007D7F0A /* SotoS3 */; };
 		840DD5282F96363C007D7F0A /* SotoS3FileTransfer in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5272F96363C007D7F0A /* SotoS3FileTransfer */; };
-		840DD52A2F963646007D7F0A /* ComposableArchitecture in Frameworks */ = {isa = PBXBuildFile; productRef = 840DD5292F963646007D7F0A /* ComposableArchitecture */; };
 		84F2CEDE2F965BE20054D3E2 /* Citadel in Frameworks */ = {isa = PBXBuildFile; productRef = 84F2CEDD2F965BE20054D3E2 /* Citadel */; };
 /* End PBXBuildFile section */
 
@@ -62,7 +61,6 @@
 				840DD5282F96363C007D7F0A /* SotoS3FileTransfer in Frameworks */,
 				84F2CEDE2F965BE20054D3E2 /* Citadel in Frameworks */,
 				840DD5262F963633007D7F0A /* SotoS3 in Frameworks */,
-				840DD52A2F963646007D7F0A /* ComposableArchitecture in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -133,7 +131,6 @@
 			packageProductDependencies = (
 				840DD5252F963633007D7F0A /* SotoS3 */,
 				840DD5272F96363C007D7F0A /* SotoS3FileTransfer */,
-				840DD5292F963646007D7F0A /* ComposableArchitecture */,
 				84F2CEDD2F965BE20054D3E2 /* Citadel */,
 			);
 			productName = Drift;
@@ -221,7 +218,6 @@
 			packageReferences = (
 				840DD5212F963529007D7F0A /* XCRemoteSwiftPackageReference "soto" */,
 				840DD5222F963552007D7F0A /* XCRemoteSwiftPackageReference "soto-s3-file-transfer" */,
-				840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */,
 				84F2CEDC2F965BD00054D3E2 /* XCRemoteSwiftPackageReference "Citadel" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -462,7 +458,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				XROS_DEPLOYMENT_TARGET = 26.4;
 			};
@@ -516,7 +512,7 @@
 				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				XROS_DEPLOYMENT_TARGET = 26.4;
 			};
@@ -541,7 +537,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Drift.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Drift";
 				XROS_DEPLOYMENT_TARGET = 26.4;
@@ -567,7 +563,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Drift.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Drift";
 				XROS_DEPLOYMENT_TARGET = 26.4;
@@ -592,7 +588,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				TEST_TARGET_NAME = Drift;
 				XROS_DEPLOYMENT_TARGET = 26.4;
@@ -617,7 +613,7 @@
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
-				SWIFT_VERSION = 5.0;
+				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2,7";
 				TEST_TARGET_NAME = Drift;
 				XROS_DEPLOYMENT_TARGET = 26.4;
@@ -682,14 +678,6 @@
 				minimumVersion = 2.3.0;
 			};
 		};
-		840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/pointfreeco/swift-composable-architecture";
-			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 1.25.5;
-			};
-		};
 		84F2CEDC2F965BD00054D3E2 /* XCRemoteSwiftPackageReference "Citadel" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/orlandos-nl/Citadel.git";
@@ -710,11 +698,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 840DD5222F963552007D7F0A /* XCRemoteSwiftPackageReference "soto-s3-file-transfer" */;
 			productName = SotoS3FileTransfer;
-		};
-		840DD5292F963646007D7F0A /* ComposableArchitecture */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 840DD5232F9635AB007D7F0A /* XCRemoteSwiftPackageReference "swift-composable-architecture" */;
-			productName = ComposableArchitecture;
 		};
 		84F2CEDD2F965BE20054D3E2 /* Citadel */ = {
 			isa = XCSwiftPackageProductDependency;
