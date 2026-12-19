@@ -9,7 +9,8 @@ import Foundation
 
 /// Creates ZIP archives using only Foundation, which works inside the App Sandbox.
 /// `NSFileCoordinator` with `.forUploading` hands back a temporary ZIP of a directory;
-/// that ZIP is only valid inside the accessor block, so it is copied to the destination there.
+/// that ZIP is only valid inside the accessor block, so it is moved to the destination there.
+/// Archives larger than 4 GB are written as ZIP64 (verified with a 5 GiB file and `zipinfo`).
 nonisolated enum ZipArchiver {
     struct ArchiveError: LocalizedError {
         let message: String
@@ -27,7 +28,13 @@ nonisolated enum ZipArchiver {
                 if fm.fileExists(atPath: destination.path) {
                     try fm.removeItem(at: destination)
                 }
-                try fm.copyItem(at: zipURL, to: destination)
+                // Move rather than copy: a multi-gigabyte archive must not need twice the disk
+                // space. Only the chosen file is writable in the sandbox, so no sibling staging file.
+                do {
+                    try fm.moveItem(at: zipURL, to: destination)
+                } catch {
+                    try fm.copyItem(at: zipURL, to: destination)
+                }
             } catch {
                 copyError = error
             }
