@@ -6,142 +6,259 @@
 //
 
 import Foundation
-import Citadel
+@preconcurrency import Citadel
 import Crypto
-import NIO
+import NIOCore
 import NIOFoundationCompat
 import NIOSSH
 
 // MARK: - SFTP Errors
 
-enum SFTPServiceError: Error, LocalizedError {
+enum SFTPServiceError: Error, LocalizedError, Equatable {
     case notConnected
     case operationNotSupported(String)
-    case authenticationFailed(String)
     case invalidKey(String)
+    case hostKeyMismatch(host: String, expected: String, presented: String)
+    /// Citadel signs RSA logins with SHA-1 (`ssh-rsa`), which OpenSSH 8.8+ rejects by default.
+    case rsaKeyRejected
 
     var errorDescription: String? {
         switch self {
-        case .notConnected: return "Not connected to SFTP server"
-        case .operationNotSupported(let op): return op
-        case .authenticationFailed(let msg): return "Authentication failed: \(msg)"
-        case .invalidKey(let msg): return "Invalid private key: \(msg)"
+        case .notConnected:
+            return "Not connected to SFTP server"
+        case .operationNotSupported(let operation):
+            return operation
+        case .invalidKey(let message):
+            return "Invalid private key: \(message)"
+        case let .hostKeyMismatch(host, expected, presented):
+            return """
+            The host key of \(host) has changed. This can mean someone is intercepting the connection. \
+            Expected \(expected), got \(presented). If the server was reinstalled, use "Reset Host Key" in the sidebar.
+            """
+        case .rsaKeyRejected:
+            return """
+            The server rejected the RSA key. Drift can only sign RSA logins with SHA-1 (ssh-rsa), which \
+            OpenSSH 8.8 and later refuse. Use an Ed25519 key instead: ssh-keygen -t ed25519
+            """
         }
     }
 }
 
+// MARK: - Authentication
+
+enum SFTPAuthentication: Sendable {
+    case password(String)
+    case privateKey(Data, passphrase: String?)
+}
+
 // MARK: - SFTP Service
+
+/// `SFTPFile` is not `Sendable`, but `read` and `write` only touch immutable state plus the
+/// client's lock-protected request IDs and event-loop-confined response table, so concurrent
+/// requests on one handle are safe. The handle is closed only after every request finished
+/// (`withFile` closes it after its body, which awaits the whole task group).
+private nonisolated struct ConcurrentFileHandle: @unchecked Sendable {
+    let file: SFTPFile
+}
 
 actor SFTPService: RemoteFileService {
     private var client: SSHClient?
     private var sftpClient: SFTPClient?
     let connection: SFTPConnection
+    private let knownHosts: KnownHostsStore
 
-    init(connection: SFTPConnection) {
+    /// Outcome of the host key check of the most recent `connect`, for display in the UI.
+    private(set) var hostKeyOutcome: TrustOnFirstUseValidator.Outcome?
+
+    /// 32 KiB is the read size every SFTP server must accept (draft-ietf-secsh-filexfer §3).
+    private static let readChunkSize = 32 * 1024
+    /// Citadel splits writes above 32 000 bytes into sequential requests (swift-nio-ssh #99);
+    /// staying below keeps one request per write so they can be pipelined.
+    private static let writeChunkSize = 32_000
+    /// Outstanding requests per file. Throughput ≈ depth × chunk / RTT, so 64 × 32 KiB at 50 ms
+    /// allows ~40 MB/s instead of ~0.6 MB/s with one request at a time. Same default as OpenSSH.
+    private static let pipelineDepth = 64
+
+    init(connection: SFTPConnection, knownHosts: KnownHostsStore = .shared) {
         self.connection = connection
+        self.knownHosts = knownHosts
     }
 
     // MARK: - Connect
 
-    func connect(password: String) async throws {
-        self.client = try await SSHClient.connect(
-            host: connection.host,
-            port: connection.port,
-            authenticationMethod: .passwordBased(
-                username: connection.username,
-                password: password
-            ),
-            hostKeyValidator: .acceptAnything(),
-            reconnect: .always
-        )
-        self.sftpClient = try await client!.openSFTP()
-    }
+    func connect(_ authentication: SFTPAuthentication) async throws {
+        let method = try Self.authenticationMethod(for: authentication, username: connection.username)
+        let validator = TrustOnFirstUseValidator(host: connection.host, port: connection.port, store: knownHosts)
 
-    func connect(privateKeyData: Data, passphrase: String?) async throws {
-        guard let keyString = String(data: privateKeyData, encoding: .utf8) else {
-            throw SFTPServiceError.invalidKey("Could not read private key data")
-        }
-
-        let authMethod: SSHAuthenticationMethod
-
-        if keyString.contains("OPENSSH PRIVATE KEY") {
-            authMethod = try parseOpenSSHKey(keyString, username: connection.username)
-        } else if keyString.contains("EC PRIVATE KEY") || keyString.contains("BEGIN PRIVATE KEY") {
-            if let key = try? P256.Signing.PrivateKey(pemRepresentation: keyString) {
-                authMethod = .p256(username: connection.username, privateKey: key)
-            } else if let key = try? P384.Signing.PrivateKey(pemRepresentation: keyString) {
-                authMethod = .p384(username: connection.username, privateKey: key)
-            } else if let key = try? P521.Signing.PrivateKey(pemRepresentation: keyString) {
-                authMethod = .p521(username: connection.username, privateKey: key)
-            } else {
-                throw SFTPServiceError.invalidKey("Unsupported EC key type")
-            }
-        } else {
-            throw SFTPServiceError.invalidKey(
-                "Unsupported private key format. Supported: OpenSSH (Ed25519), EC PEM (P-256/P-384/P-521)"
+        let sshClient: SSHClient
+        do {
+            sshClient = try await SSHClient.connect(
+                host: connection.host,
+                port: connection.port,
+                authenticationMethod: method,
+                hostKeyValidator: .custom(validator),
+                // `.always` retries in an unbounded loop without backoff when the host is
+                // unreachable; one attempt per drop plus `activeSFTP()` covers idle disconnects.
+                reconnect: .once
             )
+        } catch {
+            hostKeyOutcome = validator.outcome
+            if case let .mismatch(expected, presented) = validator.outcome {
+                throw SFTPServiceError.hostKeyMismatch(host: connection.host, expected: expected, presented: presented)
+            }
+            if Self.isRSAKey(authentication), let clientError = error as? SSHClientError,
+               case .allAuthenticationOptionsFailed = clientError {
+                throw SFTPServiceError.rsaKeyRejected
+            }
+            throw error
         }
+        hostKeyOutcome = validator.outcome
 
-        self.client = try await SSHClient.connect(
-            host: connection.host,
-            port: connection.port,
-            authenticationMethod: authMethod,
-            hostKeyValidator: .acceptAnything(),
-            reconnect: .always
-        )
-        self.sftpClient = try await client!.openSFTP()
+        do {
+            let sftp = try await sshClient.openSFTP()
+            client = sshClient
+            sftpClient = sftp
+        } catch {
+            try? await sshClient.close()
+            throw error
+        }
     }
 
-    // MARK: - RemoteFileService Conformance
+    /// Returns a live SFTP channel, reopening it on the existing SSH session if the server
+    /// closed only the channel (common after long idle periods).
+    private func activeSFTP() async throws -> SFTPClient {
+        if let sftpClient, sftpClient.isActive {
+            return sftpClient
+        }
+        guard let client, client.isConnected else {
+            throw SFTPServiceError.notConnected
+        }
+        let reopened = try await client.openSFTP()
+        sftpClient = reopened
+        return reopened
+    }
+
+    // MARK: - Key Parsing
+
+    static func authenticationMethod(for authentication: SFTPAuthentication, username: String) throws -> SSHAuthenticationMethod {
+        switch authentication {
+        case .password(let password):
+            return .passwordBased(username: username, password: password)
+        case let .privateKey(data, passphrase):
+            guard let keyString = String(data: data, encoding: .utf8) else {
+                throw SFTPServiceError.invalidKey("The file is not a text-based private key")
+            }
+            return try privateKeyMethod(keyString: keyString, passphrase: passphrase, username: username)
+        }
+    }
+
+    static func isRSAKey(_ authentication: SFTPAuthentication) -> Bool {
+        guard case let .privateKey(data, _) = authentication,
+              let keyString = String(data: data, encoding: .utf8) else { return false }
+        if keyString.contains("BEGIN RSA PRIVATE KEY") { return true }
+        guard keyString.contains("BEGIN OPENSSH PRIVATE KEY") else { return false }
+        return (try? SSHKeyDetection.detectPrivateKeyType(from: keyString))?.rawValue == "ssh-rsa"
+    }
+
+    private static func privateKeyMethod(keyString: String, passphrase: String?, username: String) throws -> SSHAuthenticationMethod {
+        let decryptionKey = passphrase.flatMap { $0.isEmpty ? nil : Data($0.utf8) }
+
+        if keyString.contains("BEGIN OPENSSH PRIVATE KEY") {
+            let keyType: SSHKeyType
+            do {
+                keyType = try SSHKeyDetection.detectPrivateKeyType(from: keyString)
+            } catch {
+                throw SFTPServiceError.invalidKey("Unrecognised OpenSSH key")
+            }
+            do {
+                switch keyType.rawValue {
+                case "ssh-ed25519":
+                    let key = try Curve25519.Signing.PrivateKey(sshEd25519: keyString, decryptionKey: decryptionKey)
+                    return .ed25519(username: username, privateKey: key)
+                case "ssh-rsa":
+                    let key = try Insecure.RSA.PrivateKey(sshRsa: keyString, decryptionKey: decryptionKey)
+                    return .rsa(username: username, privateKey: key)
+                default:
+                    throw SFTPServiceError.invalidKey(
+                        "\(keyType) keys in OpenSSH format are not supported. Convert with: ssh-keygen -p -m PEM -f <keyfile>"
+                    )
+                }
+            } catch let error as SFTPServiceError {
+                throw error
+            } catch {
+                let description = String(describing: error)
+                if description.contains("missingDecryptionKey") {
+                    throw SFTPServiceError.invalidKey("The key is passphrase-protected. Enter its passphrase.")
+                }
+                throw SFTPServiceError.invalidKey("Could not decrypt the key. Check the passphrase.")
+            }
+        }
+
+        if keyString.contains("BEGIN EC PRIVATE KEY") || keyString.contains("BEGIN PRIVATE KEY") {
+            if let key = try? P256.Signing.PrivateKey(pemRepresentation: keyString) {
+                return .p256(username: username, privateKey: key)
+            }
+            if let key = try? P384.Signing.PrivateKey(pemRepresentation: keyString) {
+                return .p384(username: username, privateKey: key)
+            }
+            if let key = try? P521.Signing.PrivateKey(pemRepresentation: keyString) {
+                return .p521(username: username, privateKey: key)
+            }
+            throw SFTPServiceError.invalidKey("Unsupported or encrypted PEM key. Supported: unencrypted EC (P-256/P-384/P-521)")
+        }
+
+        throw SFTPServiceError.invalidKey(
+            "Unsupported key format. Supported: OpenSSH Ed25519/RSA (optionally with passphrase) and PEM EC keys"
+        )
+    }
+
+    // MARK: - Error Descriptions
 
     static func describeError(_ error: Error) -> String {
         if let sftpError = error as? SFTPServiceError {
             return sftpError.localizedDescription
         }
-
-        let desc = String(describing: error)
-
-        // Citadel SSHClientError patterns
-        if desc.contains("SSHClientError") {
-            if desc.contains("authenticationFailed") || desc.contains("error 3") {
-                return "Authentication failed — check username and password"
-            }
-            if desc.contains("connectionClosed") || desc.contains("error 4") {
-                return "Connection closed by server — the server may limit concurrent sessions or the path may not exist"
+        if let clientError = error as? SSHClientError {
+            switch clientError {
+            case .allAuthenticationOptionsFailed,
+                 .unsupportedPasswordAuthentication,
+                 .unsupportedPrivateKeyAuthentication,
+                 .unsupportedHostBasedAuthentication:
+                return "Authentication failed — check username and credentials"
+            case .channelCreationFailed:
+                return "The server refused to open an SFTP channel — it may limit concurrent sessions"
             }
         }
+        if let sftpStatus = error as? SFTPMessage.Status {
+            return "Server error: \(sftpStatus.message)"
+        }
+        if let channelError = error as? ChannelError, channelError == .ioOnClosedChannel || channelError == .alreadyClosed {
+            return "SSH connection lost — reconnect and try again"
+        }
 
-        // NIO connection errors
-        if desc.contains("NIO-ConnectionError") || desc.contains("NIOConnectionError") {
-            let nsError = error as NSError
-            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
-                return "Connection failed: \(underlying.localizedDescription)"
-            }
-            if desc.contains("refused") || desc.contains("ECONNREFUSED") {
+        let description = String(describing: error)
+        if description.contains("NIOConnectionError") || description.contains("connectTimeout") {
+            if description.contains("refused") || description.contains("ECONNREFUSED") {
                 return "Connection refused — check host and port"
             }
-            if desc.contains("timed out") || desc.contains("ETIMEDOUT") {
+            if description.contains("timeout") || description.contains("ETIMEDOUT") {
                 return "Connection timed out — host may be unreachable"
             }
             return "Could not connect to server — verify host, port, and network access"
         }
-
-        // NIO SSH errors
-        if desc.contains("tcpShutdown") {
+        if description.contains("tcpShutdown") {
             return "SSH connection lost — server closed the connection"
         }
-        if desc.contains("AuthenticationFailed") || desc.contains("authentication") {
-            return "Authentication failed — check username and credentials"
-        }
-
         return error.localizedDescription
     }
+
+    // MARK: - Listing
 
     func listContainers() async throws -> [RemoteItem] {
         let homePath = connection.initialDirectory ?? "/"
         return [RemoteItem(
             id: homePath,
-            name: homePath == "/" ? "Root" : String(homePath.split(separator: "/").last ?? "Home"),
+            name: homePath == "/" ? "Root" : RemotePath.lastSegment(of: homePath),
             kind: .bucket,
             size: nil,
             lastModified: nil,
@@ -151,30 +268,21 @@ actor SFTPService: RemoteFileService {
     }
 
     func listItems(container: String, path: String?) async throws -> [RemoteItem] {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
-        let dirPath = path ?? container
-
-        let entries = try await sftp.listDirectory(atPath: dirPath)
+        let sftp = try await activeSFTP()
+        let directory = path ?? container
+        let entries = try await sftp.listDirectory(atPath: directory)
 
         return entries.flatMap { name in
             name.components.compactMap { component in
                 let filename = component.filename
                 guard filename != "." && filename != ".." else { return nil }
-
-                let isDir = component.attributes.permissions
-                    .map { ($0 & 0o170000) == 0o040000 } ?? false
-                let fullPath: String
-                if dirPath.hasSuffix("/") {
-                    fullPath = dirPath + filename
-                } else {
-                    fullPath = dirPath + "/" + filename
-                }
-
+                let fullPath = RemotePath.joinSFTP(directory, filename)
+                let isDirectory = Self.isDirectory(component.attributes)
                 return RemoteItem(
-                    id: isDir ? fullPath + "/" : fullPath,
+                    id: isDirectory ? fullPath + "/" : fullPath,
                     name: filename,
-                    kind: isDir ? .folder : .file,
-                    size: component.attributes.size.map { Int64($0) },
+                    kind: isDirectory ? .folder : .file,
+                    size: component.attributes.size.map { Int64(clamping: $0) },
                     lastModified: component.attributes.accessModificationTime?.modificationTime,
                     storageClass: nil,
                     contentType: nil,
@@ -185,76 +293,187 @@ actor SFTPService: RemoteFileService {
     }
 
     func listAllFiles(container: String, path: String) async throws -> [RemoteItem] {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
+        let sftp = try await activeSFTP()
         return try await collectFiles(sftp: sftp, path: path)
     }
 
-    func upload(
+    // MARK: - Transfer
+
+    /// Streams in fixed-size chunks, so memory stays bounded (depth × chunk) for any file size.
+    /// Pipelined upload: up to `pipelineDepth` write requests are in flight at once, like
+    /// OpenSSH's `sftp -R 64`. Missing parent directories are created first.
+    nonisolated func upload(
         localURL: URL,
         container: String,
         remotePath: String,
         progress: (@Sendable (Double) -> Void)?
     ) async throws {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
+        let sftp = try await activeSFTP()
+        try await Self.createParentDirectories(of: remotePath, using: sftp)
 
-        let data = try Data(contentsOf: localURL)
-        let totalSize = data.count
-        let chunkSize = 32 * 1024
-        var buffer = ByteBuffer(data: data)
+        let reader = try FileHandle(forReadingFrom: localURL)
+        defer { try? reader.close() }
+        let totalSize = (try? reader.seekToEnd()) ?? 0
+        try reader.seek(toOffset: 0)
 
-        let fileHandle = try await sftp.openFile(
-            filePath: remotePath,
-            flags: [.create, .write, .truncate]
-        )
+        try await sftp.withFile(filePath: remotePath, flags: [.create, .write, .truncate]) { file in
+            let handle = ConcurrentFileHandle(file: file)
+            try await withThrowingTaskGroup(of: Int.self) { group in
+                var nextOffset: UInt64 = 0
+                var sent: UInt64 = 0
+                var inFlight = 0
+                var reachedEnd = false
 
-        var offset: UInt64 = 0
-        while buffer.readableBytes > 0 {
-            let length = min(chunkSize, buffer.readableBytes)
-            let chunk = buffer.readSlice(length: length)!
-            try await fileHandle.write(chunk, at: offset)
-            offset += UInt64(length)
-            progress?(Double(offset) / Double(totalSize))
+                while true {
+                    while !reachedEnd && inFlight < Self.pipelineDepth {
+                        try Task.checkCancellation()
+                        guard let data = try reader.read(upToCount: Self.writeChunkSize), !data.isEmpty else {
+                            reachedEnd = true
+                            break
+                        }
+                        let offset = nextOffset
+                        nextOffset += UInt64(data.count)
+                        group.addTask {
+                            try await handle.file.write(ByteBuffer(data: data), at: offset)
+                            return data.count
+                        }
+                        inFlight += 1
+                    }
+                    guard let written = try await group.next() else { break }
+                    inFlight -= 1
+                    sent += UInt64(written)
+                    if totalSize > 0 {
+                        progress?(min(1, Double(sent) / Double(totalSize)))
+                    }
+                }
+            }
         }
-
-        try await fileHandle.close()
+        progress?(1)
     }
 
-    func download(
+    /// Pipelined download: the expected size is split into chunks that are requested
+    /// concurrently and written at their offsets. Short reads are completed and a file that grew
+    /// since `stat` is read to its end. A failed or cancelled download removes the partial file.
+    nonisolated func download(
         container: String,
         remotePath: String,
         to localURL: URL,
         progress: (@Sendable (Double) -> Void)?
     ) async throws {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
+        let sftp = try await activeSFTP()
+        let expectedSize = try await sftp.getAttributes(at: remotePath).size ?? 0
 
-        let attrs = try await sftp.getAttributes(at: remotePath)
-        let totalSize = attrs.size ?? 0
-
-        let fileHandle = try await sftp.openFile(filePath: remotePath, flags: .read)
-
-        var allData = ByteBuffer()
-        let chunkSize: UInt32 = 32 * 1024
-        var offset: UInt64 = 0
-
-        while true {
-            let chunk = try await fileHandle.read(from: offset, length: chunkSize)
-            guard chunk.readableBytes > 0 else { break }
-            var mutableChunk = chunk
-            allData.writeBuffer(&mutableChunk)
-            offset += UInt64(chunk.readableBytes)
-            if totalSize > 0 {
-                progress?(Double(offset) / Double(totalSize))
-            }
+        guard FileManager.default.createFile(atPath: localURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: localURL.path])
+        }
+        let writer: FileHandle
+        do {
+            writer = try FileHandle(forWritingTo: localURL)
+        } catch {
+            try? FileManager.default.removeItem(at: localURL)
+            throw error
         }
 
-        try await fileHandle.close()
+        do {
+            try await sftp.withFile(filePath: remotePath, flags: .read) { file in
+                let handle = ConcurrentFileHandle(file: file)
+                let chunk = UInt64(Self.readChunkSize)
+                var received: UInt64 = 0
 
-        let fileData = Data(buffer: allData)
-        try fileData.write(to: localURL)
+                func store(_ buffer: ByteBuffer, at offset: UInt64) throws {
+                    try writer.seek(toOffset: offset)
+                    try writer.write(contentsOf: buffer.readableBytesView)
+                    received += UInt64(buffer.readableBytes)
+                    if expectedSize > 0 {
+                        progress?(min(1, Double(received) / Double(expectedSize)))
+                    }
+                }
+
+                var nextOffset: UInt64 = 0
+                try await withThrowingTaskGroup(of: (UInt64, ByteBuffer).self) { group in
+                    var inFlight = 0
+                    while true {
+                        while inFlight < Self.pipelineDepth && nextOffset < expectedSize {
+                            let offset = nextOffset
+                            let length = UInt32(min(chunk, expectedSize - offset))
+                            nextOffset += UInt64(length)
+                            group.addTask {
+                                (offset, try await Self.readFully(handle, from: offset, length: length))
+                            }
+                            inFlight += 1
+                        }
+                        guard let (offset, buffer) = try await group.next() else { break }
+                        inFlight -= 1
+                        try Task.checkCancellation()
+                        try store(buffer, at: offset)
+                    }
+                }
+
+                // The file may have grown since `stat`; read whatever follows sequentially.
+                var tailOffset = nextOffset
+                while true {
+                    try Task.checkCancellation()
+                    let buffer = try await handle.file.read(from: tailOffset, length: UInt32(chunk))
+                    guard buffer.readableBytes > 0 else { break }
+                    try store(buffer, at: tailOffset)
+                    tailOffset += UInt64(buffer.readableBytes)
+                }
+            }
+            try writer.close()
+        } catch {
+            try? writer.close()
+            try? FileManager.default.removeItem(at: localURL)
+            throw error
+        }
+        progress?(1)
     }
 
+    /// SFTP servers may return fewer bytes than requested before EOF; keep reading the rest.
+    private static func readFully(_ handle: ConcurrentFileHandle, from offset: UInt64, length: UInt32) async throws -> ByteBuffer {
+        var result = try await handle.file.read(from: offset, length: length)
+        while result.readableBytes < Int(length) {
+            try Task.checkCancellation()
+            var rest = try await handle.file.read(
+                from: offset + UInt64(result.readableBytes),
+                length: length - UInt32(result.readableBytes)
+            )
+            guard rest.readableBytes > 0 else { break }   // EOF: the file shrank
+            result.writeBuffer(&rest)
+        }
+        return result
+    }
+
+    /// `mkdir -p` for the parent of `remotePath`. Concurrent uploads may race to create the same
+    /// folder, so a failed `mkdir` only counts if the folder still does not exist afterwards.
+    private static func createParentDirectories(of remotePath: String, using sftp: SFTPClient) async throws {
+        let components = remotePath.split(separator: "/", omittingEmptySubsequences: true).dropLast()
+        guard !components.isEmpty else { return }
+
+        var missing: [String] = []
+        var path = remotePath.hasPrefix("/") ? "" : "."
+        var paths: [String] = []
+        for component in components {
+            path += "/" + component
+            paths.append(path)
+        }
+        // Walk up until an existing folder is found; usually the immediate parent exists.
+        for candidate in paths.reversed() {
+            if (try? await sftp.getAttributes(at: candidate)) != nil { break }
+            missing.insert(candidate, at: 0)
+        }
+        for directory in missing {
+            do {
+                try await sftp.createDirectory(atPath: directory)
+            } catch {
+                guard (try? await sftp.getAttributes(at: directory)) != nil else { throw error }
+            }
+        }
+    }
+
+    // MARK: - File Operations
+
     func deleteItem(container: String, path: String, isDirectory: Bool) async throws {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
+        let sftp = try await activeSFTP()
         if isDirectory {
             try await recursiveDelete(sftp: sftp, path: path)
         } else {
@@ -263,56 +482,59 @@ actor SFTPService: RemoteFileService {
     }
 
     func createFolder(container: String, path: String) async throws {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
-        let cleanPath = path.hasSuffix("/") ? String(path.dropLast()) : path
-        try await sftp.createDirectory(atPath: cleanPath)
+        let sftp = try await activeSFTP()
+        try await sftp.createDirectory(atPath: Self.trimmingTrailingSlash(path))
     }
 
     func renameItem(container: String, oldPath: String, newPath: String, isDirectory: Bool) async throws {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
-        let cleanOld = oldPath.hasSuffix("/") ? String(oldPath.dropLast()) : oldPath
-        let cleanNew = newPath.hasSuffix("/") ? String(newPath.dropLast()) : newPath
-        try await sftp.rename(at: cleanOld, to: cleanNew)
+        let sftp = try await activeSFTP()
+        try await sftp.rename(at: Self.trimmingTrailingSlash(oldPath), to: Self.trimmingTrailingSlash(newPath))
     }
 
-    func copyItem(container: String, sourcePath: String, destinationPath: String, isDirectory: Bool) async throws {
+    func copyItem(
+        sourceContainer: String,
+        sourcePath: String,
+        destinationContainer: String,
+        destinationPath: String,
+        isDirectory: Bool
+    ) async throws {
         throw SFTPServiceError.operationNotSupported("Server-side copy is not supported over SFTP")
     }
 
     func shutdown() async throws {
+        let sshClient = client
         sftpClient = nil
-        try await client?.close()
         client = nil
-    }
-
-    // MARK: - SFTP-Specific Operations
-
-    func getFileAttributes(path: String) async throws -> SFTPFileAttributes {
-        guard let sftp = sftpClient else { throw SFTPServiceError.notConnected }
-        return try await sftp.getAttributes(at: path)
+        try await sshClient?.close()
     }
 
     // MARK: - Private Helpers
 
+    private static func isDirectory(_ attributes: SFTPFileAttributes) -> Bool {
+        attributes.permissions.map { ($0 & 0o170000) == 0o040000 } ?? false
+    }
+
+    private static func trimmingTrailingSlash(_ path: String) -> String {
+        path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+    }
+
+    /// Symlinks are reported as files (their mode is `S_IFLNK`), so link cycles cannot recurse forever.
     private func collectFiles(sftp: SFTPClient, path: String) async throws -> [RemoteItem] {
-        let cleanPath = path.hasSuffix("/") ? String(path.dropLast()) : path
-        let entries = try await sftp.listDirectory(atPath: cleanPath)
+        let directory = Self.trimmingTrailingSlash(path)
         var result: [RemoteItem] = []
 
-        for name in entries {
-            for component in name.components {
-                guard component.filename != "." && component.filename != ".." else { continue }
-                let childPath = cleanPath + "/" + component.filename
-                let isDir = component.attributes.permissions
-                    .map { ($0 & 0o170000) == 0o040000 } ?? false
-                if isDir {
+        for name in try await sftp.listDirectory(atPath: directory) {
+            for component in name.components where component.filename != "." && component.filename != ".." {
+                try Task.checkCancellation()
+                let childPath = RemotePath.joinSFTP(directory, component.filename)
+                if Self.isDirectory(component.attributes) {
                     result.append(contentsOf: try await collectFiles(sftp: sftp, path: childPath))
                 } else {
                     result.append(RemoteItem(
                         id: childPath,
                         name: component.filename,
                         kind: .file,
-                        size: component.attributes.size.map { Int64($0) },
+                        size: component.attributes.size.map { Int64(clamping: $0) },
                         lastModified: component.attributes.accessModificationTime?.modificationTime,
                         storageClass: nil,
                         contentType: nil,
@@ -325,132 +547,17 @@ actor SFTPService: RemoteFileService {
     }
 
     private func recursiveDelete(sftp: SFTPClient, path: String) async throws {
-        let cleanPath = path.hasSuffix("/") ? String(path.dropLast()) : path
-        let entries = try await sftp.listDirectory(atPath: cleanPath)
-
-        for name in entries {
-            for component in name.components {
-                guard component.filename != "." && component.filename != ".." else { continue }
-                let childPath = cleanPath + "/" + component.filename
-                let isDir = component.attributes.permissions
-                    .map { ($0 & 0o170000) == 0o040000 } ?? false
-                if isDir {
+        let directory = Self.trimmingTrailingSlash(path)
+        for name in try await sftp.listDirectory(atPath: directory) {
+            for component in name.components where component.filename != "." && component.filename != ".." {
+                let childPath = RemotePath.joinSFTP(directory, component.filename)
+                if Self.isDirectory(component.attributes) {
                     try await recursiveDelete(sftp: sftp, path: childPath)
                 } else {
                     try await sftp.remove(at: childPath)
                 }
             }
         }
-        try await sftp.rmdir(at: cleanPath)
-    }
-
-    // MARK: - OpenSSH Key Parser
-
-    private func parseOpenSSHKey(_ pemString: String, username: String) throws -> SSHAuthenticationMethod {
-        let lines = pemString.split(separator: "\n").filter { !$0.hasPrefix("-----") }
-        let base64String = lines.joined()
-        guard let data = Data(base64Encoded: base64String) else {
-            throw SFTPServiceError.invalidKey("Could not decode key data")
-        }
-
-        let bytes = [UInt8](data)
-        let magic = Array("openssh-key-v1\0".utf8)
-        guard bytes.count > magic.count,
-              Array(bytes.prefix(magic.count)) == magic else {
-            throw SFTPServiceError.invalidKey("Invalid OpenSSH key format")
-        }
-
-        var offset = magic.count
-
-        func readUInt32() throws -> UInt32 {
-            guard offset + 4 <= bytes.count else {
-                throw SFTPServiceError.invalidKey("Truncated key data")
-            }
-            let value = UInt32(bytes[offset]) << 24
-                | UInt32(bytes[offset + 1]) << 16
-                | UInt32(bytes[offset + 2]) << 8
-                | UInt32(bytes[offset + 3])
-            offset += 4
-            return value
-        }
-
-        func readBytes() throws -> [UInt8] {
-            let length = Int(try readUInt32())
-            guard offset + length <= bytes.count else {
-                throw SFTPServiceError.invalidKey("Truncated key data")
-            }
-            let value = Array(bytes[offset..<offset + length])
-            offset += length
-            return value
-        }
-
-        let cipherName = String(bytes: try readBytes(), encoding: .utf8) ?? ""
-        let kdfName = String(bytes: try readBytes(), encoding: .utf8) ?? ""
-        let _ = try readBytes() // kdf options
-        let numKeys = try readUInt32()
-
-        guard numKeys == 1 else {
-            throw SFTPServiceError.invalidKey("Multiple keys in one file are not supported")
-        }
-        guard cipherName == "none" && kdfName == "none" else {
-            throw SFTPServiceError.invalidKey(
-                "Passphrase-protected keys are not yet supported. Remove the passphrase with: ssh-keygen -p -f <keyfile>"
-            )
-        }
-
-        let _ = try readBytes() // public key blob
-        let privateSection = try readBytes()
-
-        // Parse private section
-        var privOffset = 0
-
-        func privReadUInt32() throws -> UInt32 {
-            guard privOffset + 4 <= privateSection.count else {
-                throw SFTPServiceError.invalidKey("Truncated private key section")
-            }
-            let value = UInt32(privateSection[privOffset]) << 24
-                | UInt32(privateSection[privOffset + 1]) << 16
-                | UInt32(privateSection[privOffset + 2]) << 8
-                | UInt32(privateSection[privOffset + 3])
-            privOffset += 4
-            return value
-        }
-
-        func privReadBytes() throws -> [UInt8] {
-            let length = Int(try privReadUInt32())
-            guard privOffset + length <= privateSection.count else {
-                throw SFTPServiceError.invalidKey("Truncated private key section")
-            }
-            let value = Array(privateSection[privOffset..<privOffset + length])
-            privOffset += length
-            return value
-        }
-
-        let check1 = try privReadUInt32()
-        let check2 = try privReadUInt32()
-        guard check1 == check2 else {
-            throw SFTPServiceError.invalidKey("Key integrity check failed")
-        }
-
-        let keyType = String(bytes: try privReadBytes(), encoding: .utf8) ?? ""
-
-        switch keyType {
-        case "ssh-ed25519":
-            let _ = try privReadBytes() // public key (32 bytes)
-            let privKeyData = try privReadBytes() // 64 bytes: 32 private + 32 public
-            let rawKey = Data(privKeyData.prefix(32))
-            let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: rawKey)
-            return .ed25519(username: username, privateKey: privateKey)
-        case "ssh-rsa":
-            throw SFTPServiceError.invalidKey(
-                "RSA keys in OpenSSH format require conversion. Use: ssh-keygen -p -m PEM -f <keyfile>"
-            )
-        case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
-            throw SFTPServiceError.invalidKey(
-                "ECDSA keys in OpenSSH format require conversion to PEM. Use: ssh-keygen -p -m PEM -f <keyfile>"
-            )
-        default:
-            throw SFTPServiceError.invalidKey("Unsupported key type: \(keyType)")
-        }
+        try await sftp.rmdir(at: directory)
     }
 }

@@ -27,6 +27,9 @@ struct SFTPConnection: Identifiable, Codable, Hashable, Sendable {
     var authMethod: SFTPAuthMethod
     var initialDirectory: String?
     var privateKeyPath: String?
+    /// Security-scoped bookmark for `privateKeyPath`. The sandbox only grants access to a
+    /// user-picked file for the current launch; the bookmark keeps that access across relaunches.
+    var privateKeyBookmark: Data?
 
     init(
         id: UUID = UUID(),
@@ -36,7 +39,8 @@ struct SFTPConnection: Identifiable, Codable, Hashable, Sendable {
         username: String = "",
         authMethod: SFTPAuthMethod = .password,
         initialDirectory: String? = nil,
-        privateKeyPath: String? = nil
+        privateKeyPath: String? = nil,
+        privateKeyBookmark: Data? = nil
     ) {
         self.id = id
         self.name = name
@@ -46,5 +50,26 @@ struct SFTPConnection: Identifiable, Codable, Hashable, Sendable {
         self.authMethod = authMethod
         self.initialDirectory = initialDirectory
         self.privateKeyPath = privateKeyPath
+        self.privateKeyBookmark = privateKeyBookmark
+    }
+
+    /// Reads the private key, resolving the security-scoped bookmark when there is one.
+    func readPrivateKey() throws -> Data {
+        if let privateKeyBookmark {
+            var isStale = false
+            let url = try URL(
+                resolvingBookmarkData: privateKeyBookmark,
+                options: .withSecurityScope,
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            )
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer { if didAccess { url.stopAccessingSecurityScopedResource() } }
+            return try Data(contentsOf: url)
+        }
+        guard let privateKeyPath, !privateKeyPath.isEmpty else {
+            throw SFTPServiceError.invalidKey("No private key file selected")
+        }
+        return try Data(contentsOf: URL(fileURLWithPath: privateKeyPath))
     }
 }

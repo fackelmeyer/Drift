@@ -19,7 +19,10 @@ struct SFTPConnectionFormView: View {
     @State private var authMethod: SFTPAuthMethod = .password
     @State private var password: String = ""
     @State private var privateKeyPath: String = ""
+    @State private var privateKeyBookmark: Data?
+    @State private var bookmarkedKeyPath: String?
     @State private var passphrase: String = ""
+    @State private var saveError: String?
     @State private var initialDirectory: String = ""
 
     @State private var isTesting = false
@@ -101,11 +104,20 @@ struct SFTPConnectionFormView: View {
                 HStack {
                     TextField("Private Key Path", text: $privateKeyPath)
                         .truncationMode(.middle)
+                        .onChange(of: privateKeyPath) { _, newValue in
+                            // A typed path has no sandbox permission; only a picked file does.
+                            if newValue != bookmarkedKeyPath {
+                                privateKeyBookmark = nil
+                            }
+                        }
                     Button("Browse…") {
                         chooseKeyFile()
                     }
                 }
                 SecureField("Passphrase (optional)", text: $passphrase)
+                Text("Supported: OpenSSH Ed25519 and RSA keys (with or without passphrase), unencrypted PEM EC keys.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -124,7 +136,7 @@ struct SFTPConnectionFormView: View {
                 Button("Test Connection") {
                     Task { await testConnection() }
                 }
-                .disabled(host.isEmpty || username.isEmpty || isTesting)
+                .disabled(!isFormValid || isTesting)
 
                 if isTesting {
                     ProgressView()
@@ -132,12 +144,18 @@ struct SFTPConnectionFormView: View {
                 }
 
                 Spacer()
-
-                if let result = testResult {
-                    Label(result, systemImage: testSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
-                        .foregroundStyle(testSuccess ? .green : .red)
-                        .font(.caption)
-                }
+            }
+            if let result = testResult {
+                Label(result, systemImage: testSuccess ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .foregroundStyle(testSuccess ? .green : .red)
+                    .font(.caption)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let saveError {
+                Label(saveError, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .font(.caption)
             }
         }
     }
@@ -151,12 +169,21 @@ struct SFTPConnectionFormView: View {
             Spacer()
             Button(isEditing ? "Save" : "Add") { saveConnection() }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.isEmpty || host.isEmpty || username.isEmpty)
+                .disabled(!isFormValid)
         }
         .padding()
     }
 
     // MARK: - Helpers
+
+    private var trimmedHost: String { host.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private var isFormValid: Bool {
+        !name.trimmingCharacters(in: .whitespaces).isEmpty
+            && !trimmedHost.isEmpty
+            && !username.isEmpty
+            && (authMethod == .password || !privateKeyPath.isEmpty)
+    }
 
     private var portBinding: Binding<String> {
         Binding(
@@ -235,6 +262,8 @@ struct SFTPConnectionFormView: View {
         authMethod = conn.authMethod
         initialDirectory = conn.initialDirectory ?? ""
         privateKeyPath = conn.privateKeyPath ?? ""
+        privateKeyBookmark = conn.privateKeyBookmark
+        bookmarkedKeyPath = conn.privateKeyBookmark == nil ? nil : conn.privateKeyPath
         // Load credential from keychain
         if let secret = try? KeychainService.loadSecretKey(for: conn.id, serviceType: .sftp) {
             if conn.authMethod == .password {
@@ -245,26 +274,37 @@ struct SFTPConnectionFormView: View {
         }
     }
 
-    private func saveConnection() {
-        let conn = SFTPConnection(
-            id: existingConnection?.id ?? UUID(),
-            name: name,
-            host: host,
+    private func makeConnection(id: UUID) -> SFTPConnection {
+        let directory = initialDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usesKey = authMethod == .privateKey
+        return SFTPConnection(
+            id: id,
+            name: name.trimmingCharacters(in: .whitespaces),
+            host: trimmedHost,
             port: port,
             username: username,
             authMethod: authMethod,
-            initialDirectory: initialDirectory.isEmpty ? nil : initialDirectory,
-            privateKeyPath: authMethod == .privateKey ? (privateKeyPath.isEmpty ? nil : privateKeyPath) : nil
+            initialDirectory: directory.isEmpty ? nil : directory,
+            privateKeyPath: usesKey && !privateKeyPath.isEmpty ? privateKeyPath : nil,
+            privateKeyBookmark: usesKey ? privateKeyBookmark : nil
         )
+    }
 
-        // Save credential to keychain
+    private func saveConnection() {
+        let conn = makeConnection(id: existingConnection?.id ?? UUID())
+
+        // The keychain holds the password or the key passphrase. An empty value removes a stale
+        // one, so a former password is never sent as a key passphrase after switching methods.
         let credential = authMethod == .password ? password : passphrase
-        if !credential.isEmpty {
-            do {
+        do {
+            if credential.isEmpty {
+                try KeychainService.deleteSecretKey(for: conn.id, serviceType: .sftp)
+            } else {
                 try KeychainService.saveSecretKey(credential, for: conn.id, serviceType: .sftp)
-            } catch {
-                print("[SFTP Debug] Keychain save FAILED: \(error)")
             }
+        } catch {
+            saveError = "Could not store credentials in the keychain: \(error.localizedDescription)"
+            return
         }
 
         if isEditing {
@@ -279,25 +319,24 @@ struct SFTPConnectionFormView: View {
         isTesting = true
         testResult = nil
 
-        let sftpService = SFTPService(connection: SFTPConnection(
-            name: name, host: host, port: port, username: username,
-            authMethod: authMethod,
-            initialDirectory: initialDirectory.isEmpty ? nil : initialDirectory,
-            privateKeyPath: authMethod == .privateKey ? privateKeyPath : nil
-        ))
+        let connection = makeConnection(id: UUID())
+        let sftpService = SFTPService(connection: connection)
 
         do {
-            if authMethod == .privateKey, !privateKeyPath.isEmpty {
-                let keyData = try Data(contentsOf: URL(fileURLWithPath: privateKeyPath))
-                try await sftpService.connect(privateKeyData: keyData, passphrase: passphrase.isEmpty ? nil : passphrase)
-            } else {
-                try await sftpService.connect(password: password)
-            }
+            let authentication: SFTPAuthentication = authMethod == .privateKey
+                ? .privateKey(try connection.readPrivateKey(), passphrase: passphrase.isEmpty ? nil : passphrase)
+                : .password(password)
+            try await sftpService.connect(authentication)
             // Try listing to verify connection works
-            _ = try await sftpService.listItems(container: "/", path: initialDirectory.isEmpty ? "/" : initialDirectory)
+            _ = try await sftpService.listItems(container: "/", path: connection.initialDirectory ?? "/")
+            let outcome = await sftpService.hostKeyOutcome
             try await sftpService.shutdown()
             testSuccess = true
-            testResult = "Connected successfully"
+            if case let .trustedNewHost(fingerprint) = outcome {
+                testResult = "Connected. New host key trusted: \(fingerprint)"
+            } else {
+                testResult = "Connected successfully"
+            }
         } catch {
             testSuccess = false
             testResult = SFTPService.describeError(error)
@@ -323,6 +362,12 @@ struct SFTPConnectionFormView: View {
         }
 
         if panel.runModal() == .OK, let url = panel.url {
+            privateKeyBookmark = try? url.bookmarkData(
+                options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            bookmarkedKeyPath = url.path
             privateKeyPath = url.path
         }
     }
