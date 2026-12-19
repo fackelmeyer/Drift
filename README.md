@@ -76,7 +76,7 @@ A native macOS client for Amazon S3 and S3-compatible storage providers. Built w
 │             │  Breadcrumbs   │  Preview          │
 ├─────────────┴────────────────┴───────────────────┤
 │                 Transfer Panel                    │
-│           (TCA Reducer — queued transfers)        │
+│        (TransferQueue — queued transfers)        │
 ├──────────────────────────────────────────────────┤
 │              Services Layer                       │
 │  S3Service · KeychainService · BookmarkStore      │
@@ -85,15 +85,15 @@ A native macOS client for Amazon S3 and S3-compatible storage providers. Built w
 
 **State management** uses two patterns:
 - `@Observable` classes (`BrowserState`, `ConnectionStore`) for UI-driven state
-- TCA `Reducer` (`TransferFeature`) for the transfer queue — supports cancellation, pause/resume, and concurrent transfer limits
+- `TransferQueue` (also `@Observable`) for transfers — cancellation, pause/resume, retries with backoff and concurrent transfer limits
 
 ## Dependencies
 
 | Package | Version | Purpose |
 |---|---|---|
-| [Soto](https://github.com/soto-project/soto) | 7.13.0+ | AWS S3 SDK (SotoS3, SotoCore) |
+| [Soto](https://github.com/soto-project/soto) | 7.18+ | AWS S3 SDK (SotoS3, SotoCore) |
 | [Soto S3 File Transfer](https://github.com/soto-project/soto-s3-file-transfer) | 2.3.0+ | Managed file transfers & sync |
-| [Swift Composable Architecture](https://github.com/pointfreeco/swift-composable-architecture) | 1.25.5+ | Transfer queue state management |
+| [Citadel](https://github.com/orlandos-nl/Citadel) | 0.12.1+ | SSH/SFTP client |
 
 All dependencies are managed via Swift Package Manager and resolve automatically in Xcode.
 
@@ -111,7 +111,7 @@ Drift/
 │   ├── Editor/                    # Inline text editor
 │   ├── Sidebar/                   # Connections, bookmarks
 │   ├── Sync/                      # S3 bidirectional sync
-│   └── Transfers/                 # TCA-based transfer engine
+│   └── Transfers/                 # Transfer queue and panel
 └── Utilities/                     # Helpers (file size formatting)
 ```
 
