@@ -94,7 +94,14 @@ protocol RemoteFileService: Actor, Sendable {
     func deleteItem(container: String, path: String, isDirectory: Bool) async throws
     func createFolder(container: String, path: String) async throws
     func renameItem(container: String, oldPath: String, newPath: String, isDirectory: Bool) async throws
-    func copyItem(container: String, sourcePath: String, destinationPath: String, isDirectory: Bool) async throws
+    /// Server-side copy. Source and destination may live in different containers (S3 buckets).
+    func copyItem(
+        sourceContainer: String,
+        sourcePath: String,
+        destinationContainer: String,
+        destinationPath: String,
+        isDirectory: Bool
+    ) async throws
 
     // MARK: - Lifecycle
 

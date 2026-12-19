@@ -68,6 +68,18 @@ struct ConnectionFormView: View {
                     TextField("Connection Name", text: $name)
                     TextField("Endpoint URL", text: $endpoint)
                         .textContentType(.URL)
+                    if let endpointProblem {
+                        Text(endpointProblem)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    } else if usesPlainHTTPRemotely {
+                        Label(
+                            "Unencrypted connection: file contents and metadata are sent in clear text. Use https unless this is a trusted local network.",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    }
                     TextField("Region", text: $region)
                     Toggle("Force Path Style", isOn: $forcePathStyle)
                     TextField("Default Bucket (optional)", text: $defaultBucket)
@@ -107,7 +119,7 @@ struct ConnectionFormView: View {
                 Button("Test Connection") {
                     testConnection()
                 }
-                .disabled(isTesting || accessKeyID.isEmpty || (secretAccessKey.isEmpty && existingConnection == nil))
+                .disabled(isTesting || !hasCredentials || endpointProblem != nil)
 
                 if isTesting {
                     ProgressView()
@@ -125,12 +137,64 @@ struct ConnectionFormView: View {
                     save()
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.isEmpty || accessKeyID.isEmpty || (secretAccessKey.isEmpty && existingConnection == nil))
+                .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || !hasCredentials || endpointProblem != nil)
             }
             .padding()
         }
         .frame(width: 480, height: 560)
     }
+
+    // MARK: - Validation
+
+    private var trimmedEndpoint: String {
+        endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var hasCredentials: Bool {
+        !accessKeyID.trimmingCharacters(in: .whitespaces).isEmpty
+            && (!secretAccessKey.isEmpty || existingConnection != nil)
+    }
+
+    /// Explains why the endpoint is unusable, or `nil` if it is fine. Empty means AWS.
+    private var endpointProblem: String? {
+        guard !trimmedEndpoint.isEmpty else {
+            return provider == .aws || provider == .custom ? nil : "An endpoint is required for \(provider.rawValue)"
+        }
+        if trimmedEndpoint.contains("<") || trimmedEndpoint.contains(">") {
+            return "Replace the placeholder in the endpoint (e.g. your account ID)"
+        }
+        guard let components = URLComponents(string: trimmedEndpoint),
+              let scheme = components.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = components.host, !host.isEmpty else {
+            return "Enter a full URL, e.g. https://s3.example.com"
+        }
+        return nil
+    }
+
+    /// Plain `http` to anything but this Mac. Soto talks to S3 through SwiftNIO, so App Transport
+    /// Security does not block it; the user has to know.
+    private var usesPlainHTTPRemotely: Bool {
+        guard let components = URLComponents(string: trimmedEndpoint),
+              components.scheme?.lowercased() == "http",
+              let host = components.host?.lowercased() else { return false }
+        return !["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
+    }
+
+    private func makeConnection(id: UUID) -> S3Connection {
+        let bucket = defaultBucket.trimmingCharacters(in: .whitespacesAndNewlines)
+        return S3Connection(
+            id: id,
+            name: name.trimmingCharacters(in: .whitespaces),
+            provider: provider,
+            endpoint: trimmedEndpoint,
+            region: region.trimmingCharacters(in: .whitespacesAndNewlines),
+            accessKeyID: accessKeyID.trimmingCharacters(in: .whitespacesAndNewlines),
+            forcePathStyle: forcePathStyle,
+            defaultBucket: bucket.isEmpty ? nil : bucket
+        )
+    }
+
+    // MARK: - Actions
 
     private func save() {
         let id = existingConnection?.id ?? UUID()
@@ -145,16 +209,7 @@ struct ConnectionFormView: View {
             }
         }
 
-        let connection = S3Connection(
-            id: id,
-            name: name,
-            provider: provider,
-            endpoint: endpoint,
-            region: region,
-            accessKeyID: accessKeyID,
-            forcePathStyle: forcePathStyle,
-            defaultBucket: defaultBucket.isEmpty ? nil : defaultBucket
-        )
+        let connection = makeConnection(id: id)
 
         if existingConnection != nil {
             connectionStore.updateS3(connection)
@@ -186,29 +241,16 @@ struct ConnectionFormView: View {
             return
         }
 
-        let conn = S3Connection(
-            name: name,
-            provider: provider,
-            endpoint: endpoint,
-            region: region,
-            accessKeyID: accessKeyID,
-            forcePathStyle: forcePathStyle
-        )
-
+        let service = S3Service(connection: makeConnection(id: UUID()), secretAccessKey: secret)
         Task {
-            let service = S3Service(connection: conn, secretAccessKey: secret)
             do {
                 let buckets = try await service.listBuckets()
-                await MainActor.run {
-                    testResult = .success(bucketCount: buckets.count)
-                    isTesting = false
-                }
+                testResult = .success(bucketCount: buckets.count)
             } catch {
-                await MainActor.run {
-                    testResult = .failure(S3ServiceError.describe(error))
-                    isTesting = false
-                }
+                testResult = .failure(S3ServiceError.describe(error))
             }
+            isTesting = false
+            // AWSClient must be shut down before it is released.
             try? await service.shutdown()
         }
     }

@@ -1,5 +1,6 @@
 import Foundation
 import NIOCore
+import os
 import SotoCore
 import SotoS3
 import SotoS3FileTransfer
@@ -14,16 +15,41 @@ final class ServiceRegistry {
     private var capabilitiesMap: [UUID: ServiceCapabilities] = [:]
     private var connectionTypes: [UUID: ConnectionType] = [:]
 
-    func register(_ service: any RemoteFileService, for connectionID: UUID, type: ConnectionType, capabilities: ServiceCapabilities) {
+    /// Registers a service. Any service previously registered for the connection is returned
+    /// so the caller can shut it down.
+    @discardableResult
+    func register(
+        _ service: any RemoteFileService,
+        for connectionID: UUID,
+        type: ConnectionType,
+        capabilities: ServiceCapabilities
+    ) -> (any RemoteFileService)? {
+        let previous = services[connectionID]
         services[connectionID] = service
         capabilitiesMap[connectionID] = capabilities
         connectionTypes[connectionID] = type
+        return previous
     }
 
-    func unregister(connectionID: UUID) {
-        services.removeValue(forKey: connectionID)
+    /// Removes the service and returns it so the caller can shut it down.
+    @discardableResult
+    func unregister(connectionID: UUID) -> (any RemoteFileService)? {
         capabilitiesMap.removeValue(forKey: connectionID)
         connectionTypes.removeValue(forKey: connectionID)
+        return services.removeValue(forKey: connectionID)
+    }
+
+    /// Unregisters and shuts down the service for a connection (disconnect, edit, delete).
+    func shutdown(connectionID: UUID) async {
+        guard let service = unregister(connectionID: connectionID) else { return }
+        try? await service.shutdown()
+    }
+
+    /// Human-readable error text using the right protocol-specific mapping.
+    func describe(_ error: Error, for connectionID: UUID) -> String {
+        connectionTypes[connectionID] == .sftp
+            ? SFTPService.describeError(error)
+            : S3ServiceError.describe(error)
     }
 
     func service(for connectionID: UUID) -> (any RemoteFileService)? {
@@ -49,24 +75,21 @@ final class ServiceRegistry {
     }
 }
 
-/// Backward-compatible alias during transition
-typealias S3ServiceRegistry = ServiceRegistry
-
 // MARK: - S3 Error Helpers
 
 enum S3ServiceError: Error, LocalizedError {
-    case detailedError(code: String, message: String, statusCode: UInt?)
     case invalidS3URL(bucket: String, key: String)
+    case partialDelete(failed: Int, firstMessage: String)
+    case copyIntoItself(source: String)
 
     var errorDescription: String? {
         switch self {
-        case .detailedError(let code, let message, let statusCode):
-            if let statusCode {
-                return "\(code) (HTTP \(statusCode)): \(message)"
-            }
-            return "\(code): \(message)"
         case .invalidS3URL(let bucket, let key):
             return "Invalid S3 URL for bucket '\(bucket)', key '\(key)'"
+        case let .partialDelete(failed, firstMessage):
+            return "\(failed) object(s) could not be deleted: \(firstMessage)"
+        case .copyIntoItself(let source):
+            return "Cannot copy or move \"\(source)\" into itself"
         }
     }
 
@@ -91,14 +114,16 @@ enum S3ServiceError: Error, LocalizedError {
 }
 
 #if DEBUG
-/// Logging middleware that prints the actual request URL for debugging
+/// Logs each request's method and URL (never headers, which carry the signature) in debug builds.
 struct S3RequestLogger: AWSMiddlewareProtocol {
+    private static let logger = os.Logger(subsystem: AppPaths.logSubsystem, category: "S3")
+
     func handle(
         _ request: AWSHTTPRequest,
         context: AWSMiddlewareContext,
         next: AWSMiddlewareNextHandler
     ) async throws -> AWSHTTPResponse {
-        print("[S3] \(request.method) \(request.url)")
+        Self.logger.debug("\(request.method.rawValue, privacy: .public) \(request.url.absoluteString, privacy: .private)")
         return try await next(request, context)
     }
 }
@@ -139,10 +164,16 @@ actor S3Service {
 
         // Note: Soto automatically uses path-style addressing for non-Amazon endpoints.
         // The forcePathStyle flag on S3Connection is informational for the UI.
+        // Soto signs every streamed upload as `aws-chunked` (STREAMING-AWS4-HMAC-SHA256-PAYLOAD).
+        // Several S3-compatible providers (notably Cloudflare R2) reject that, so custom https
+        // endpoints send an unsigned payload instead; TLS protects its integrity. Plain http keeps
+        // the signed chunks, because there nothing else would stop the payload being altered.
+        let isCustomHTTPS = endpoint.flatMap { URL(string: $0)?.scheme?.lowercased() } == "https"
         self.s3 = S3(
             client: awsClient,
             region: region,
-            endpoint: endpoint
+            endpoint: endpoint,
+            options: isCustomHTTPS ? [.s3DisableChunkedUploads] : []
         )
 
         self.transferManager = S3FileTransferManager(
@@ -192,7 +223,7 @@ actor S3Service {
             if let prefixes = response.commonPrefixes {
                 for p in prefixes {
                     guard let fullPrefix = p.prefix else { continue }
-                    let name = String(fullPrefix.dropLast().split(separator: "/").last ?? Substring(fullPrefix))
+                    let name = RemotePath.lastSegment(of: fullPrefix)
                     items.append(RemoteItem(
                         id: fullPrefix,
                         name: name,
@@ -273,13 +304,12 @@ actor S3Service {
         guard let s3File = S3File(url: "s3://\(bucket)/\(key)") else {
             throw S3ServiceError.invalidS3URL(bucket: bucket, key: key)
         }
-        // Pre-calculate file size to avoid repeated filesystem lookups in progress callback
-        let fileSize = (try? FileManager.default.attributesOfItem(atPath: localURL.path)[.size] as? Int64) ?? 1
         try await transferManager.copy(
             from: localURL.path,
             to: s3File,
-            progress: { transferred in
-                progress?(Double(transferred) / Double(fileSize))
+            progress: { fraction in
+                // Soto reports the fraction already (0...1). Empty files report NaN.
+                progress?(fraction.isFinite ? min(1, max(0, fraction)) : 1)
             }
         )
     }
@@ -295,15 +325,11 @@ actor S3Service {
         guard let s3File = S3File(url: "s3://\(bucket)/\(key)") else {
             throw S3ServiceError.invalidS3URL(bucket: bucket, key: key)
         }
-        let headRequest = S3.HeadObjectRequest(bucket: bucket, key: key)
-        let headResponse = try await s3.headObject(headRequest)
-        let totalSize = headResponse.contentLength ?? 1
-
         try await transferManager.copy(
             from: s3File,
             to: localURL.path,
-            progress: { transferred in
-                progress?(Double(transferred) / Double(totalSize))
+            progress: { fraction in
+                progress?(fraction.isFinite ? min(1, max(0, fraction)) : 1)
             }
         )
     }
@@ -315,17 +341,22 @@ actor S3Service {
         _ = try await s3.deleteObject(request)
     }
 
-    /// Batch-delete up to 1000 objects at once
+    /// Batch-delete objects, 1000 keys per request (the S3 limit).
+    /// `quiet` mode still reports per-key failures in `errors`; those are surfaced, not dropped.
     func deleteObjects(bucket: String, keys: [String]) async throws {
-        guard !keys.isEmpty else { return }
-        // S3 deleteObjects supports max 1000 keys per request
-        for batch in stride(from: 0, to: keys.count, by: 1000).map({ Array(keys[$0..<min($0 + 1000, keys.count)]) }) {
-            let objects = batch.map { S3.ObjectIdentifier(key: $0) }
+        var failures: [S3.Error] = []
+        for start in stride(from: 0, to: keys.count, by: 1000) {
+            let batch = keys[start..<min(start + 1000, keys.count)]
             let request = S3.DeleteObjectsRequest(
                 bucket: bucket,
-                delete: S3.Delete(objects: objects, quiet: true)
+                delete: S3.Delete(objects: batch.map { S3.ObjectIdentifier(key: $0) }, quiet: true)
             )
-            _ = try await s3.deleteObjects(request)
+            let response = try await s3.deleteObjects(request)
+            failures.append(contentsOf: response.errors ?? [])
+        }
+        if let first = failures.first {
+            let message = [first.key, first.message ?? first.code].compactMap { $0 }.joined(separator: ": ")
+            throw S3ServiceError.partialDelete(failed: failures.count, firstMessage: message)
         }
     }
 
@@ -350,10 +381,11 @@ actor S3Service {
 
     // MARK: - Copy
 
-    func copyObject(bucket: String, sourceKey: String, destinationKey: String) async throws {
+    /// Server-side copy. Objects above 5 GB need multipart copy, which is not implemented.
+    func copyObject(sourceBucket: String, sourceKey: String, destinationBucket: String, destinationKey: String) async throws {
         let request = S3.CopyObjectRequest(
-            bucket: bucket,
-            copySource: "\(bucket)/\(sourceKey)",
+            bucket: destinationBucket,
+            copySource: RemotePath.s3CopySource(bucket: sourceBucket, key: sourceKey),
             key: destinationKey
         )
         _ = try await s3.copyObject(request)
@@ -361,27 +393,38 @@ actor S3Service {
 
     /// Rename an object (copy to new key, then delete old key)
     func renameObject(bucket: String, oldKey: String, newKey: String) async throws {
-        try await copyObject(bucket: bucket, sourceKey: oldKey, destinationKey: newKey)
+        try await copyObject(sourceBucket: bucket, sourceKey: oldKey, destinationBucket: bucket, destinationKey: newKey)
         try await deleteObject(bucket: bucket, key: oldKey)
     }
 
-    /// Copy an entire folder prefix to a new prefix
-    func copyFolder(bucket: String, sourcePrefix: String, destPrefix: String) async throws {
+    /// Copy every object below `sourcePrefix` to `destPrefix`, possibly in another bucket.
+    ///
+    /// Copying a prefix into itself or one of its descendants is rejected: the listing would
+    /// pick up the copies it just created, and a following delete (move/rename) would wipe both.
+    func copyFolder(sourceBucket: String, sourcePrefix: String, destinationBucket: String, destPrefix: String) async throws {
         let source = sourcePrefix.hasSuffix("/") ? sourcePrefix : sourcePrefix + "/"
         let dest = destPrefix.hasSuffix("/") ? destPrefix : destPrefix + "/"
+        if sourceBucket == destinationBucket && RemotePath.isSameOrDescendant(dest, of: source) {
+            throw S3ServiceError.copyIntoItself(source: source)
+        }
         var continuationToken: String? = nil
         repeat {
             let request = S3.ListObjectsV2Request(
-                bucket: bucket,
+                bucket: sourceBucket,
                 continuationToken: continuationToken,
                 prefix: source
             )
             let response = try await s3.listObjectsV2(request)
             for object in response.contents ?? [] {
                 guard let key = object.key else { continue }
+                try Task.checkCancellation()
                 let relativePath = String(key.dropFirst(source.count))
-                let destKey = dest + relativePath
-                try await copyObject(bucket: bucket, sourceKey: key, destinationKey: destKey)
+                try await copyObject(
+                    sourceBucket: sourceBucket,
+                    sourceKey: key,
+                    destinationBucket: destinationBucket,
+                    destinationKey: dest + relativePath
+                )
             }
             continuationToken = response.isTruncated == true ? response.nextContinuationToken : nil
         } while continuationToken != nil
@@ -390,20 +433,30 @@ actor S3Service {
     // MARK: - Presigned URL
 
     func generatePresignedURL(bucket: String, key: String, expiresIn: TimeAmount) async throws -> URL {
-        // Build the object URL based on endpoint configuration
-        let objectURL: URL
-        if !connection.endpoint.isEmpty, let base = URL(string: connection.endpoint) {
-            // Custom endpoint (R2, MinIO, etc.) — use path-style: endpoint/bucket/key
-            objectURL = base.appendingPathComponent(bucket).appendingPathComponent(key)
-        } else {
-            // Standard AWS — use virtual-hosted style: bucket.s3.region.amazonaws.com/key
-            let host = "\(bucket).s3.\(connection.region).amazonaws.com"
-            guard let url = URL(string: "https://\(host)/\(key)") else {
-                throw S3ServiceError.invalidS3URL(bucket: bucket, key: key)
-            }
-            objectURL = url
+        guard let objectURL = Self.objectURL(connection: connection, bucket: bucket, key: key) else {
+            throw S3ServiceError.invalidS3URL(bucket: bucket, key: key)
         }
         return try await s3.signURL(url: objectURL, httpMethod: .GET, expires: expiresIn)
+    }
+
+    /// Unsigned object URL. Path-style for custom endpoints and for bucket names with dots
+    /// (virtual-hosted TLS certificates do not cover them), virtual-hosted otherwise.
+    nonisolated static func objectURL(connection: S3Connection, bucket: String, key: String) -> URL? {
+        let encodedKey = RemotePath.encodeS3Key(key)
+        if !connection.endpoint.isEmpty {
+            guard var components = URLComponents(string: connection.endpoint),
+                  components.scheme != nil, components.host != nil else { return nil }
+            let basePath = components.percentEncodedPath.hasSuffix("/")
+                ? String(components.percentEncodedPath.dropLast())
+                : components.percentEncodedPath
+            components.percentEncodedPath = "\(basePath)/\(bucket)/\(encodedKey)"
+            return components.url
+        }
+        let regionalHost = "s3.\(connection.region).amazonaws.com"
+        if bucket.contains(".") {
+            return URL(string: "https://\(regionalHost)/\(bucket)/\(encodedKey)")
+        }
+        return URL(string: "https://\(bucket).\(regionalHost)/\(encodedKey)")
     }
 
     // MARK: - Create Folder
@@ -487,7 +540,7 @@ actor S3Service {
         // Copy the version to the same key (makes it the latest version)
         let request = S3.CopyObjectRequest(
             bucket: bucket,
-            copySource: "\(bucket)/\(key)?versionId=\(versionId)",
+            copySource: RemotePath.s3CopySource(bucket: bucket, key: key, versionID: versionId),
             key: key
         )
         _ = try await s3.copyObject(request)
@@ -615,19 +668,36 @@ extension S3Service: RemoteFileService {
     }
 
     func renameItem(container: String, oldPath: String, newPath: String, isDirectory: Bool) async throws {
+        guard oldPath != newPath else { return }
         if isDirectory {
-            try await copyFolder(bucket: container, sourcePrefix: oldPath, destPrefix: newPath)
+            try await copyFolder(sourceBucket: container, sourcePrefix: oldPath, destinationBucket: container, destPrefix: newPath)
             try await deleteFolder(bucket: container, prefix: oldPath)
         } else {
             try await renameObject(bucket: container, oldKey: oldPath, newKey: newPath)
         }
     }
 
-    func copyItem(container: String, sourcePath: String, destinationPath: String, isDirectory: Bool) async throws {
+    func copyItem(
+        sourceContainer: String,
+        sourcePath: String,
+        destinationContainer: String,
+        destinationPath: String,
+        isDirectory: Bool
+    ) async throws {
         if isDirectory {
-            try await copyFolder(bucket: container, sourcePrefix: sourcePath, destPrefix: destinationPath)
+            try await copyFolder(
+                sourceBucket: sourceContainer,
+                sourcePrefix: sourcePath,
+                destinationBucket: destinationContainer,
+                destPrefix: destinationPath
+            )
         } else {
-            try await copyObject(bucket: container, sourceKey: sourcePath, destinationKey: destinationPath)
+            try await copyObject(
+                sourceBucket: sourceContainer,
+                sourceKey: sourcePath,
+                destinationBucket: destinationContainer,
+                destinationKey: destinationPath
+            )
         }
     }
 }
